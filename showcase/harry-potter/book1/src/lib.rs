@@ -1,9 +1,9 @@
 //! # Book 1: The Philosopher's Stone
 //!
 //! Rust mechanisms: `#![forbid(unsafe_code)]`, ownership of `PhilosophersStone`,
-//! exhaustive `House` sorting, `Result`-gated `MirrorOfErised`, and **private
-//! spoiler boundaries** (Snape's true allegiance is non-`pub` and cannot be
-//! imported by Books 2–6).
+//! exhaustive `House` sorting, `Result`-gated `MirrorOfErised`, and private
+//! spoiler boundaries (Snape's true allegiance is non-`pub` and cannot be
+//! imported by Books 2-6).
 //!
 //! ## Spoiler Boundary Check (`E0603`)
 //! ```compile_fail,E0603
@@ -17,7 +17,7 @@ use magic_core::{
     ElderWand, HollyWand, House, Intent, MirrorOfErised, Parselmouth, UnbrokenHorcruxes, Wizard,
 };
 
-/// PRIVATE TWIST: Unreachable from Books 2–6 (`E0603`) until Pensieve reveal in Book 7.
+/// PRIVATE TWIST: Unreachable from Books 2-6 (`E0603`) until Pensieve reveal in Book 7.
 #[allow(dead_code)]
 struct SnapeLovesLily;
 

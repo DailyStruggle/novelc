@@ -1,70 +1,71 @@
-# `novelc`
+# novelc
 
-**Compile fiction with `rustc`. Treat the borrow checker as a continuity editor.**
+`novelc` is a Rust workspace that compiles narrative state and continuity constraints through `rustc`. It uses the Rust type checker, borrow checker, lifetime checker, `const` evaluator, `Send`/`Sync` traits, module visibility, and compiler lints as a static prefilter for manuscripts and claim graphs.
 
-Started by taking the *"Rewrite All of Harry Potter in Rust"* meme completely seriously, `novelc` is a zero-dependency Rust workspace that turns `rustc`'s type checker, borrow checker, lifetime checker, `const` evaluator, `Send`/`Sync` auto-traits, module visibility, and lints into a deterministic **editorial prefilter** for novels.
-
-- **Zero external crates.** Compiles offline with standard `rustc` + `cargo`.
-- **~75 ms per check.** Runs `rustc --emit=metadata` without LLVM codegen and maps compiler errors back to exact Markdown lines and prose sentences.
-- **Includes all 7 Harry Potter books as a compiling 8-crate Rust workspace** (`book1` -> `book7`) where Books 1, 3, 5, 6, and 7 are `#![forbid(unsafe_code)]`, the only `unsafe` blocks in the entire saga are Voldemort's Dark Magic, and **plot holes are verified `compile_fail` doctests**.
-
----
+The workspace uses only the Rust standard library and declares no external crates in `Cargo.toml`. `novelc check` lowers Markdown directive comments to Rust, runs `rustc --emit=metadata` (skipping LLVM codegen; roughly 75 ms per check on the included manuscripts), and maps diagnostics back to Markdown line numbers and adjacent prose lines.
 
 ## Quick Start
 
+To run the seven-crate Harry Potter chronicle:
+
 ```bash
-# 1. Compile and execute all 7 books of Harry Potter as a single typed causal chain
 cargo run -p book7_deathly_hallows
+```
 
-# 2. See rustc reject 7 Harry Potter plot holes (E0382, E0505, E0499, E0308, E0080, E0603, E0599)
+To print the raw `rustc` diagnostics for all eight `compile_fail` plot-hole doctests (`E0382`, `E0505`, `E0499`, `E0308`, `E0080`, `E0603`, `E0599`):
+
+```bash
 cargo test --workspace --doc -- --show-output
+```
 
-# 3. Run the Markdown editorial prefilter demo (1 clean draft + 3 broken drafts)
+To run the Markdown prefilter against one valid draft and three drafts with planted errors:
+
+```bash
 cargo run -p novelc -- demo
+```
 
-# 4. Run the prose proc-macro (`chapter! { ... }`) and social-circle typestate examples
+To run the `chapter!` proc-macro and social-circle typestate examples:
+
+```bash
 cargo run -p prose-macros --bin canon_clean
 cargo run -p prose-macros --bin social_circle_typestate
 ```
 
----
+## Compiler Checks and Narrative Mappings
 
-## How Rust Subsystems Map to Editorial Checks
-
-| Rust Mechanism | Literary Role | Plot Hole Caught by `rustc` |
+| Rust Mechanism | Modeled Construct | Diagnostic Triggered on Violation |
 |---|---|---|
-| Move semantics (`!Copy`, `!Clone`) | Unique artifacts & living characters | Using an item after giving it away; dead characters speaking (`E0382`) |
-| Lifetimes (`'caster`) & NLL | Spells, disguises & scoped effects | A curse remaining active after its caster dies (`E0505`) |
-| Aliasing XOR Mutability (`&mut T`) | Physical presence / Time-Turner | A character acting simultaneously in two rooms (`E0499`) |
-| Zero-sized proof tokens (`Knowledge<S>`) | Epistemic logic ("who knows what?") | Acting on a secret nobody ever told that character (`E0425`) |
-| Distinct linear types (`Destroyed<H>`) | Uncheatable checklist (7 Horcruxes) | Destroying the Diary twice (`E0382`) or forgetting Nagini (`E0308`) |
-| `Drop` bomb (`UnbreakableVow`) | Binding magical oath | Dropping an unfulfilled vow kills the binder at runtime |
-| `#[deny(unused_variables)]` + `#[must_use]` | Chekhov's Gun | Planting a setup in Act 1 and forgetting to fire or dismiss it |
-| Exhaustive `match` | Mysteries & prophecies | Forgetting to account for a suspect (`E0004`) |
-| `std::thread::scope` + `!Sync` `LocalWhisper` | Multi-POV timelines | Cross-continent telepathy without an `mpsc` Owl channel (`E0277`) |
-| Module visibility (`pub` vs private) | Series spoiler & DM boundaries | Book 2 referencing a Book 7 twist kept private in Book 1 (`E0603`) |
-| `const` evaluation (`assert!`) | Age Line, Oulipo & pacing limits | 16-year-old entering the Goblet, lipogram violations, overcrowded scenes (`E0080`) |
-| `#![deny(unsafe_code)]` | Realism & Dark Magic quarantine | Unjustified Deus Ex Machina / retcons / unreliable narrators |
+| Move semantics (`!Copy`, `!Clone`) | Unique artifacts and living characters | `E0382`: using a transferred item or a deceased character |
+| Lifetimes (`'caster`) and NLL | Spells and scoped effects | `E0505`: sustaining a spell after its caster is consumed |
+| Exclusive mutable borrows (`&mut T`) | Physical scene presence / Time-Turner | `E0499`: simultaneous mutable presence in two scenes |
+| Proof tokens (`Knowledge<S>`) | Character knowledge ("who knows what") | `E0425`: acting on a secret without a discovery or transfer token |
+| Distinct linear types (`Destroyed<H>`) | Seven distinct Horcrux tokens | `E0382` on duplicate destruction; `E0308` if any token is missing |
+| `Drop` assertion (`UnbreakableVow`) | Binding oath | Runtime panic if dropped without calling `.fulfill()` |
+| `#![deny(unused_variables)]` and `#[must_use]` | Foreshadowing / Chekhov's Gun | Unused variable error if planted and neither fired nor dismissed |
+| Exhaustive `match` | Mystery suspects and prophecy outcomes | `E0004`: omitted `Suspect` variant |
+| `std::thread::scope` and `!Sync` `LocalWhisper` | Concurrent POV timelines | `E0277`: sharing a local whisper across threads without an `mpsc` channel |
+| Module visibility (`pub` vs. private) | Series spoiler and private-DM boundaries | `E0603`: importing a private symbol from an earlier book or DM module |
+| `const` evaluation (`assert!`) | Age Line, lipogram, word-count, and cast-size limits | `E0080`: failed compile-time assertion |
+| `#![deny(unsafe_code)]` | Causal realism vs. explicit exceptions | Denied `unsafe` block unless `--allow-cheats` is passed |
 
----
+## Seven-Book Harry Potter Workspace
 
-## The 7-Book Harry Potter Workspace (`showcase/harry-potter/`)
+The crates under `showcase/harry-potter/` form a linear dependency chain from `book1` through `book7`. Each crate takes the prior book's exported `Canon` struct and returns the next. Books 1, 3, 5, 6, and 7 declare `#![forbid(unsafe_code)]`; `unsafe` calls appear only in `magic_core::dark_magic` for Horcrux soul-splitting (`book2`), Confunding the Goblet of Fire (`book4`), and the graveyard resurrection (`book4`).
 
-Each book is a Rust crate that consumes the previous book's exported `Canon` struct and emits the next:
-
-| Crate | Safety | Rust Mechanisms Exercised |
+| Crate | Safety Attribute | Mechanisms Exercised |
 |---|---|---|
-| `book1_philosophers_stone` | `#![forbid(unsafe_code)]` | Exhaustive `House` sorting, `Result`-gated `MirrorOfErised`, private `SnapeLovesLily` spoiler (`E0603`) |
-| `book2_chamber_of_secrets` | `unsafe` (Horcrux #1) | `Parselmouth` trait bound, `#[must_use]` basilisk-imbued `SwordOfGryffindor`, `Diary -> Destroyed<Diary>` |
-| `book3_prisoner_of_azkaban` | `#![forbid(unsafe_code)]` | `From<Scabbers> for PeterPettigrew`, Time-Turner non-overlapping `&mut` borrows via NLL |
-| `book4_goblet_of_fire` | `unsafe` (Confundus + Ritual) | `const AGE >= 17` Age Line, `TriwizardContract<Task1 -> Task2 -> Task3 -> Completed>`, `BloodLifetimeTether` |
-| `book5_order_of_the_phoenix` | `#![forbid(unsafe_code)]` | `SCOPE_GROUP_DM` module visibility, `std::thread::scope` Owl channel, `drop(sirius)`, `Knowledge<TheProphecy>` |
-| `book6_half_blood_prince` | `#![forbid(unsafe_code)]` | `UnbreakableVow` RAII drop-bomb, `Ring -> Destroyed<Ring>`, `BodyBindCurse<'dumbledore>` + Draco moves `ElderWand` |
-| `book7_deathly_hallows` | `#![forbid(unsafe_code)]` | Remaining 5 distinct Horcrux proofs (`AllSevenDestroyed`), `ElderWand` `Draco -> Harry`, exhaustive `ProphecyOutcome` |
+| `book1_philosophers_stone` | `#![forbid(unsafe_code)]` | Exhaustive `House` sorting, `Result`-gated `MirrorOfErised`, private `SnapeLovesLily` struct (`E0603`) |
+| `book2_chamber_of_secrets` | `unsafe` (`dark_magic`) | `Parselmouth` trait bound, `#[must_use]` `SwordOfGryffindor`, `Diary -> Destroyed<Diary>` |
+| `book3_prisoner_of_azkaban` | `#![forbid(unsafe_code)]` | `From<Scabbers> for PeterPettigrew`, sequential `&mut` Time-Turner scopes |
+| `book4_goblet_of_fire` | `unsafe` (`dark_magic`) | `const AGE >= 17` Age Line, `TriwizardContract<Task1 -> Task2 -> Task3 -> Completed>`, `BloodLifetimeTether` |
+| `book5_order_of_the_phoenix` | `#![forbid(unsafe_code)]` | Private `order_of_the_phoenix` module, `std::thread::scope` Owl channel, `drop(sirius)`, `Knowledge<TheProphecy>` |
+| `book6_half_blood_prince` | `#![forbid(unsafe_code)]` | `UnbreakableVow` drop assertion, `Ring -> Destroyed<Ring>`, `BodyBindCurse<'dumbledore>`, `ElderWand` moved to Draco |
+| `book7_deathly_hallows` | `#![forbid(unsafe_code)]` | Five remaining distinct Horcrux proofs (`AllSevenDestroyed`), `ElderWand` moved to Harry, exhaustive `ProphecyOutcome` |
 
-### Sample Compiler Errors Caught on Plot Holes
+### Sample Diagnostics From `compile_fail` Doctests
 
-**Voldemort stealing the Elder Wand from Dumbledore after Draco disarmed him (`E0382`):**
+Claiming `ElderWand` from Dumbledore after Draco already moved ownership (`E0382`):
+
 ```text
 error[E0382]: use of moved value: `wand_of_dumbledore`
   --> magic-core/src/lib.rs:15:45
@@ -75,7 +76,8 @@ error[E0382]: use of moved value: `wand_of_dumbledore`
    |                                             ^^^^^^^^^^^^^^^^^^ value used here after move
 ```
 
-**Body-Bind curse still holding Harry after Dumbledore dies (`E0505`):**
+Holding `BodyBindCurse` across Dumbledore's death (`E0505`):
+
 ```text
 error[E0505]: cannot move out of `dumbledore` because it is borrowed
   --> magic-core/src/lib.rs:25:23
@@ -88,7 +90,8 @@ error[E0505]: cannot move out of `dumbledore` because it is borrowed
    | ----- borrow later used here
 ```
 
-**Trying to defeat Voldemort while Nagini is still alive (`E0308`):**
+Calling `prove_all_horcruxes_destroyed` while `Nagini` has not been converted to `Destroyed<Nagini>` (`E0308`):
+
 ```text
 error[E0308]: mismatched types
   --> magic-core/src/lib.rs:58:72
@@ -97,11 +100,9 @@ error[E0308]: mismatched types
    |                                                               ^^^^^^^^ expected `Destroyed<Nagini>`, found `Nagini`
 ```
 
----
+## Checking Markdown Manuscripts
 
-## Using `novelc` on Your Own Markdown Manuscripts
-
-Write normal Markdown and add invisible HTML comment directives (`<!-- @... -->`):
+`novelc` reads standard Markdown files containing HTML comment directives (`<!-- @... -->`):
 
 ```markdown
 <!-- @cast Harry, Ron, Dumbledore -->
@@ -111,7 +112,7 @@ Write normal Markdown and add invisible HTML comment directives (`<!-- @... -->`
 <!-- @die Dumbledore -->
 ```
 
-Then run:
+To check a manuscript in strict mode (`#![deny(unsafe_code)]`), audit `@cheat` directives with `--allow-cheats`, or inspect the generated Rust with `--dump-rs`:
 
 ```bash
 cargo run -p novelc -- check manuscripts/clean_draft.md
@@ -119,28 +120,22 @@ cargo run -p novelc -- check manuscripts/broken_borrowck.md
 cargo run -p novelc -- check manuscripts/broken_borrowck.md --allow-cheats --dump-rs
 ```
 
-`novelc` lowers the manuscript to Rust, invokes `rustc --emit=metadata`, and prints a structured editorial report mapping every compiler error back to the exact Markdown line and prose sentence.
+## External Claim-Graph Adapter
 
----
+`adapters/atlas_to_rust.py` reads any SQLite `ast_claims` table (such as databases produced by `corpus-atlas`) and compiles it through two `rustc --emit=metadata` passes:
 
-## External Corpus Adapter (`adapters/atlas_to_rust.py`)
+1. **Lens 1 (Type Coherence and Voice Quarantine):** Checks competing `SIRED_OR_CREATED` origins (`E0308`), opposing stances (`E0308`), and `IC_NARRATOR` or `UNCERTAIN_RUMOR` claims wrapped in `unsafe`.
+2. **Lens 2 (Mortality and Consumption):** Maps `DESTROYED_OR_PURGED` and `DIABLERIZED` to value moves so later references or duplicate destructions fail with `E0382`.
 
-`novelc` stays pure zero-dependency Rust. For large multi-book prose archives or LLM-extracted claim graphs (such as `corpus-atlas` `ast_claims` SQLite databases), `adapters/atlas_to_rust.py` compiles any `ast_claims` table through two `rustc` lenses:
-
-1. **Lens 1 (Type Coherence & Voice Quarantine):** Competing `SIRED_OR_CREATED` origins (`E0308`), opposing stances (`E0308`), and `IC_NARRATOR` / `UNCERTAIN_RUMOR` claims quarantined in `unsafe`.
-2. **Lens 2 (Mortality & Consumption Borrow Check):** `DESTROYED_OR_PURGED` / `DIABLERIZED` moving entities by value (`E0382`).
-
-Test it immediately with the included public-domain Greek Mythology fixture:
+To run the adapter against the public-domain Greek mythology fixture in `adapters/greek_myth_sample.py`:
 
 ```bash
 python3 adapters/greek_myth_sample.py --out target/greek_myth.sqlite
 python3 adapters/atlas_to_rust.py --db target/greek_myth.sqlite --allow-ic-narrators
 ```
 
----
+## Copyright and License
 
-## Note on Parody & Attribution
-
-The Harry Potter showcase contains only original Rust code and brief structural plot summaries created for parody and educational demonstration of Rust's type system. No copyrighted prose from the novels is included.
+The `showcase/harry-potter/` crates contain original Rust code and brief structural summaries for parody and demonstration of Rust's type system. No prose from the novels is included.
 
 Licensed under the [MIT License](LICENSE).

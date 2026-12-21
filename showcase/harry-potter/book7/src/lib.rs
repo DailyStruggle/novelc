@@ -2,7 +2,7 @@
 //!
 //! Rust mechanisms:
 //! - `#![forbid(unsafe_code)]`
-//! - Uncheatable 7-Horcrux proof tokens (`Destroyed<Diary>..Destroyed<Nagini>`)
+//! - Seven distinct Horcrux proof tokens (`Destroyed<Diary>..Destroyed<Nagini>`)
 //! - Book 2's basilisk-imbued `SwordOfGryffindor` Chekhov's Gun finally fired
 //! - Pensieve reveal exposes Book 1's hidden motivation (`Always.`)
 //! - `ElderWand` moves `Draco -> Harry`, proving Voldemort's fatal ownership mistake
@@ -64,7 +64,7 @@ pub fn play_book7(mut prev: Book6Canon) -> Epilogue {
     let _ = (&prev.neville, &prev.sword);
     let destroyed_nagini = destroy_horcrux(prev.nagini, "Nagini (Neville + Sword of Gryffindor)");
 
-    // Assemble the uncheatable proof that all 7 DISTINCT Horcruxes were consumed:
+    // Assemble the proof that all 7 distinct Horcruxes were consumed:
     let all_seven = prove_all_horcruxes_destroyed(
         prev.destroyed_diary,
         prev.destroyed_ring,

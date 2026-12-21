@@ -36,7 +36,7 @@
 //! future.act("casting Patronus");
 //! ```
 //!
-//! ## Plot Hole 4: Cheating Horcrux destruction by destroying the Diary twice (`E0382`)
+//! ## Plot Hole 4: Destroying the Diary twice (`E0382`)
 //! ```compile_fail,E0382
 //! use magic_core::{UnbrokenHorcruxes, destroy_horcrux};
 //! let h = UnbrokenHorcruxes::forge();
@@ -278,7 +278,7 @@ impl SwordOfGryffindor {
 }
 
 // =========================================================================
-// UNCHEATABLE 7-HORCRUX PROOF TOKENS
+// DISTINCT 7-HORCRUX PROOF TOKENS
 // Each Horcrux is a distinct non-Copy, non-Clone type. You cannot destroy
 // the Diary 7 times -- every specific Horcrux must be individually consumed.
 // =========================================================================
