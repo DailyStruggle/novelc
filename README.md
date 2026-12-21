@@ -1,8 +1,8 @@
 # novelc
 
-`novelc` is a Rust workspace that compiles narrative state and continuity constraints through `rustc`. It uses the Rust type checker, borrow checker, lifetime checker, `const` evaluator, `Send`/`Sync` traits, module visibility, and compiler lints as a static prefilter for manuscripts and claim graphs.
+`novelc` compiles novels to Rust and runs `rustc` as a static continuity verifier. Characters, physical artifacts, spells, secrets, POV timelines, and plot payoffs are lowered into Rust ownership, lifetimes, traits, `const` assertions, and module visibility rules so narrative defects fail to compile.
 
-The workspace uses only the Rust standard library and declares no external crates in `Cargo.toml`. `novelc check` lowers Markdown directive comments to Rust, runs `rustc --emit=metadata` (skipping LLVM codegen; roughly 75 ms per check on the included manuscripts), and maps diagnostics back to Markdown line numbers and adjacent prose lines.
+The workspace uses only the Rust standard library and declares no external crates in `Cargo.toml`. `novelc check` lowers Markdown directive comments to Rust, invokes `rustc --emit=metadata` (skipping LLVM codegen; roughly 75 ms per check), and maps compiler diagnostics back to Markdown line numbers and prose lines.
 
 ## Quick Start
 
