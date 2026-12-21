@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+**/*.rmeta
+**/*.sqlite
+**/__pycache__/
+*.pyc
+.DS_Store

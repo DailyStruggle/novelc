@@ -1,0 +1,14 @@
+[package]
+name = "book7_deathly_hallows"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+magic-core = { path = "../magic-core" }
+book1_philosophers_stone = { path = "../book1" }
+book2_chamber_of_secrets = { path = "../book2" }
+book3_prisoner_of_azkaban = { path = "../book3" }
+book4_goblet_of_fire = { path = "../book4" }
+book5_order_of_the_phoenix = { path = "../book5" }
+book6_half_blood_prince = { path = "../book6" }

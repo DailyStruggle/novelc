@@ -1,0 +1,6 @@
+[package]
+name = "story-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Type-level narrative primitives for compiling fiction through rustc."

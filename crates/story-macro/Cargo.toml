@@ -1,0 +1,9 @@
+[package]
+name = "story-macro"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency proc-macro lowering controlled-English prose into borrow-checked Rust."
+
+[lib]
+proc-macro = true

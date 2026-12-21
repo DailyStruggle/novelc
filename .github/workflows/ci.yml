@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and run 7-book Harry Potter chronicle
+        run: cargo run -p book7_deathly_hallows
+      - name: Run all unit tests and compile_fail plot-hole proofs
+        run: cargo test --workspace
+      - name: Verify clean Markdown manuscript passes novelc
+        run: cargo run -p novelc -- check manuscripts/clean_draft.md
+      - name: Verify broken Markdown manuscripts are rejected by novelc
+        run: |
+          ! cargo run -p novelc -- check manuscripts/broken_borrowck.md
+          ! cargo run -p novelc -- check manuscripts/broken_pov_telepathy.md
+          ! cargo run -p novelc -- check manuscripts/broken_epistemic.md
+      - name: Verify public-domain Greek Mythology corpus-atlas adapter
+        run: |
+          python3 adapters/greek_myth_sample.py --out target/greek_myth.sqlite
+          python3 adapters/atlas_to_rust.py --db target/greek_myth.sqlite --allow-ic-narrators

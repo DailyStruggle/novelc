@@ -1,0 +1,16 @@
+[workspace]
+members = [
+    "crates/story-core",
+    "crates/story-macro",
+    "crates/novelc",
+    "showcase/harry-potter/magic-core",
+    "showcase/harry-potter/book1",
+    "showcase/harry-potter/book2",
+    "showcase/harry-potter/book3",
+    "showcase/harry-potter/book4",
+    "showcase/harry-potter/book5",
+    "showcase/harry-potter/book6",
+    "showcase/harry-potter/book7",
+    "showcase/prose-macros",
+]
+resolver = "2"

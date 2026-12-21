@@ -1,0 +1,10 @@
+[package]
+name = "book5_order_of_the_phoenix"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+magic-core = { path = "../magic-core" }
+book1_philosophers_stone = { path = "../book1" }
+book4_goblet_of_fire = { path = "../book4" }

@@ -1,0 +1,10 @@
+[package]
+name = "book3_prisoner_of_azkaban"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+magic-core = { path = "../magic-core" }
+book1_philosophers_stone = { path = "../book1" }
+book2_chamber_of_secrets = { path = "../book2" }

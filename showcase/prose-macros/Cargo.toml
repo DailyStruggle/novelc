@@ -1,0 +1,9 @@
+[package]
+name = "prose-macros"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+story-core = { path = "../../crates/story-core" }
+story-macro = { path = "../../crates/story-macro" }

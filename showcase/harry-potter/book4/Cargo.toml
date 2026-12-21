@@ -1,0 +1,10 @@
+[package]
+name = "book4_goblet_of_fire"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+magic-core = { path = "../magic-core" }
+book1_philosophers_stone = { path = "../book1" }
+book3_prisoner_of_azkaban = { path = "../book3" }
