@@ -116,6 +116,18 @@ pub enum ClipOp {
     AgeClaim { who: String, year: i64, age: i64 },
     AttrSet { who: String, trait_name: String, value: String },
     AttrMutate { who: String, trait_name: String, from: String, to: String },
+    Reveal { fact: String, witnesses: Vec<String> },
+    TellFact { from: String, to: Vec<String>, fact: String },
+    ShareNotes { from: String, to: Vec<String> },
+    KnowRef { who: String, fact: String },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnalyzeOptions {
+    /// When true, first mention of an unheld item in `@transfer`/`@use`/`@borrow_read`
+    /// implicitly initializes ownership rather than flagging missing `@hold`; only true
+    /// use-after-move and use-after-destroy violations are reported.
+    pub strict_moves_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -852,6 +864,63 @@ fn parse_segmented_timeline_with_source(
                     }
                 }
             }
+            "reveal" => {
+                // Syntax: `@reveal secret_plan` or `@reveal secret_plan: Alice, Bob`
+                let (fact_raw, wits_raw) = match arg.split_once(':') {
+                    Some((f, w)) => (f, Some(w)),
+                    None => (arg, None),
+                };
+                let fact = slug(fact_raw);
+                let witnesses: Vec<String> = wits_raw
+                    .map(|w| w.split(',').map(slug).filter(|s| !s.is_empty()).collect())
+                    .unwrap_or_default();
+                if !fact.is_empty() {
+                    for w in &witnesses {
+                        push_op(ClipOp::Present(w.clone()));
+                    }
+                    push_op(ClipOp::Reveal { fact, witnesses });
+                }
+            }
+            "tell_fact" => {
+                // Syntax: `@tell_fact Alice -> Bob, Carol: secret_plan`
+                if let Some((route, fact_raw)) = arg.split_once(':') {
+                    if let Some((f_raw, t_raw)) = route.split_once("->") {
+                        let from = slug(f_raw);
+                        let to: Vec<String> =
+                            t_raw.split(',').map(slug).filter(|s| !s.is_empty()).collect();
+                        let fact = slug(fact_raw);
+                        if !from.is_empty() && !to.is_empty() && !fact.is_empty() {
+                            push_op(ClipOp::Present(from.clone()));
+                            for rec in &to {
+                                push_op(ClipOp::Present(rec.clone()));
+                            }
+                            push_op(ClipOp::TellFact { from, to, fact });
+                        }
+                    }
+                }
+            }
+            "share_notes" => {
+                // Syntax: `@share_notes Mina -> Seward, VanHelsing, Arthur`
+                if let Some((f_raw, t_raw)) = arg.split_once("->") {
+                    let from = slug(f_raw);
+                    let to: Vec<String> =
+                        t_raw.split(',').map(slug).filter(|s| !s.is_empty()).collect();
+                    if !from.is_empty() && !to.is_empty() {
+                        push_op(ClipOp::ShareNotes { from, to });
+                    }
+                }
+            }
+            "know_ref" => {
+                // Syntax: `@know_ref Bob: secret_plan`
+                if let Some((who_raw, fact_raw)) = arg.split_once(':') {
+                    let who = slug(who_raw);
+                    let fact = slug(fact_raw);
+                    if !who.is_empty() && !fact.is_empty() {
+                        push_op(ClipOp::Present(who.clone()));
+                        push_op(ClipOp::KnowRef { who, fact });
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1229,6 +1298,7 @@ fn eval_clip(
     state: &mut FabulaState,
     branch_exits: &mut HashMap<String, Vec<(String, FabulaState)>>,
     diags: &mut Vec<NleDiagnostic>,
+    opts: AnalyzeOptions,
 ) {
     let c = &clips[clip_idx];
     let mut reported_dead_in_clip: HashSet<String> = HashSet::new();
@@ -1271,6 +1341,7 @@ fn eval_clip(
                             &mut arm_state,
                             branch_exits,
                             diags,
+                            opts,
                         );
                     }
                     exits.push((label, arm_state));
@@ -1512,6 +1583,11 @@ fn eval_clip(
                                     ),
                                     detail: reset_msg.clone(),
                                 });
+                            } else if opts.strict_moves_only {
+                                // Implicit first-mention acquisition: move directly to `to`
+                                state
+                                    .item_owner
+                                    .insert(item.clone(), (to.clone(), c.clip_id.clone()));
                             } else {
                                 diags.push(NleDiagnostic {
                                     pass: Cow::Borrowed("FABULA DEF-USE / OWNERSHIP VIOLATION"),
@@ -1588,6 +1664,11 @@ fn eval_clip(
                                     ),
                                     detail: reset_msg.clone(),
                                 });
+                            } else if opts.strict_moves_only {
+                                // Implicit first-mention acquisition: establish `owner` as current holder
+                                state
+                                    .item_owner
+                                    .insert(item.clone(), (owner.clone(), c.clip_id.clone()));
                             } else {
                                 diags.push(NleDiagnostic {
                                     pass: Cow::Borrowed("FABULA DEF-USE / OWNERSHIP VIOLATION"),
@@ -1620,7 +1701,7 @@ fn eval_clip(
                         ),
                         detail: format!("Destroyed in clip `{dclip}` (L{dline})"),
                     });
-                } else if !state.item_owner.contains_key(item) {
+                } else if !state.item_owner.contains_key(item) && !opts.strict_moves_only {
                     diags.push(NleDiagnostic {
                         pass: Cow::Borrowed("FABULA DEF-USE / OWNERSHIP VIOLATION"),
                         severity: Cow::Borrowed("ERROR"),
@@ -1779,13 +1860,22 @@ fn eval_clip(
     }
 }
 
-/// Run the 5 compiler static-analysis passes over the segmented NLE clip graph:
-///   1. NLE Track Interval-Overlap (Bilocation / Resource Aliasing; branch-exclusive aware)
-///   2. Fabula Def-Use, Ownership, Mortality, FSM, Branching DAG Meet & Cyclic Time-Loop Fixed Point
-///   3. Epistemic Taint / Information-Flow Lattice (Story-Time, Post-Merge Meet & Loop Carry)
-///   4. Per-Clip Focalization Scope Verification
-///   5. Discourse-Time Liveness / Dead-Store & Cut Order Diagnostics (Syuzhet Order)
+/// Run all 7 compiler static-analysis passes over the segmented NLE clip graph.
+#[allow(dead_code)]
 pub fn analyze_timeline(clips: Vec<Clip>) -> TimelineReport {
+    analyze_timeline_with_options(clips, AnalyzeOptions::default())
+}
+
+/// Run all 7 compiler static-analysis passes with configurable analysis options
+/// (e.g., `strict_moves_only` for raw-prose implicit-first-hold borrow checking):
+///   1. NLE Track Interval-Overlap, Concurrent-Self & Spatial-Temporal Travel Bounds
+///   2. Fabula Def-Use, Ownership, Mortality, FSM, Branching DAG Meet & Cyclic Time-Loop Fixed Point
+///   3. Epistemic Taint / Information-Flow Lattice
+///   4. Per-Clip Focalization Scope Verification
+///   5. Discourse-Time Liveness / Dead-Store & Cut Order Diagnostics
+///   6. Calendar SAT (Gregorian/Julian/Mod-7), Duration Delta, Age & Attribute Drift
+///   7. Information-Flow Provenance Reachability (`@reveal`, `@tell_fact`, `@share_notes`, `@know_ref`)
+pub fn analyze_timeline_with_options(clips: Vec<Clip>, opts: AnalyzeOptions) -> TimelineReport {
     let t0 = Instant::now();
     let mut diags: Vec<NleDiagnostic> = Vec::new();
 
@@ -2042,6 +2132,7 @@ pub fn analyze_timeline(clips: Vec<Clip>) -> TimelineReport {
                             &mut body_state,
                             &mut scratch_branch_exits,
                             &mut scratch_diags,
+                            opts,
                         );
                     }
                     let next_in =
@@ -2067,6 +2158,7 @@ pub fn analyze_timeline(clips: Vec<Clip>) -> TimelineReport {
                         &mut final_state,
                         &mut branch_exits,
                         &mut diags,
+                        opts,
                     );
                     if step == 0 {
                         header_exit_state = final_state.clone();
@@ -2104,6 +2196,7 @@ pub fn analyze_timeline(clips: Vec<Clip>) -> TimelineReport {
             &mut state,
             &mut branch_exits,
             &mut diags,
+            opts,
         );
         pos += 1;
     }
@@ -2225,6 +2318,11 @@ pub fn analyze_timeline(clips: Vec<Clip>) -> TimelineReport {
     // PASS 6: Calendar SAT (Gregorian & Mod-7), Duration Delta, Age & Trait Drift
     // -----------------------------------------------------------------
     run_pass6_calendar_and_attributes(&clips, &fabula_order, &mut diags);
+
+    // -----------------------------------------------------------------
+    // PASS 7: Information-Flow Provenance Reachability ("How Could They Know?")
+    // -----------------------------------------------------------------
+    run_pass7_epistemic_provenance(&clips, &fabula_order, &mut diags);
 
     sort_diagnostics(&mut diags, &clip_index_by_id, &clips);
     let error_count = diags.iter().filter(|d| d.severity == "ERROR").count();
@@ -2668,6 +2766,175 @@ fn run_pass6_calendar_and_attributes(
                         _ => {
                             attr_state
                                 .insert(key, (to.clone(), c.clip_id.clone(), lop.md_line));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn copresence_path_exists(
+    adj: &HashMap<String, HashSet<String>>,
+    sources: &BTreeSet<String>,
+    target: &str,
+) -> bool {
+    if sources.contains(target) {
+        return true;
+    }
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut q: VecDeque<&str> = VecDeque::new();
+    for s in sources {
+        visited.insert(s.as_str());
+        q.push_back(s.as_str());
+    }
+    while let Some(u) = q.pop_front() {
+        if let Some(nbs) = adj.get(u) {
+            for v in nbs {
+                if v == target {
+                    return true;
+                }
+                if visited.insert(v.as_str()) {
+                    q.push_back(v.as_str());
+                }
+            }
+        }
+    }
+    false
+}
+
+fn run_pass7_epistemic_provenance(
+    clips: &[Clip],
+    fabula_order: &[usize],
+    diags: &mut Vec<NleDiagnostic>,
+) {
+    let mut known_by: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut reveal_origin: HashMap<String, (String, usize)> = HashMap::new();
+    let mut copresent_adj: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for &ci in fabula_order {
+        let c = &clips[ci];
+        let mut present_in_clip: BTreeSet<String> = BTreeSet::new();
+        for lop in &c.ops {
+            if let ClipOp::Present(w) = &lop.op {
+                present_in_clip.insert(w.clone());
+            }
+        }
+        // Record pairwise co-presence contact edges for reachability diagnostics
+        let pres_vec: Vec<String> = present_in_clip.iter().cloned().collect();
+        for i in 0..pres_vec.len() {
+            for j in (i + 1)..pres_vec.len() {
+                copresent_adj
+                    .entry(pres_vec[i].clone())
+                    .or_default()
+                    .insert(pres_vec[j].clone());
+                copresent_adj
+                    .entry(pres_vec[j].clone())
+                    .or_default()
+                    .insert(pres_vec[i].clone());
+            }
+        }
+
+        for lop in &c.ops {
+            match &lop.op {
+                ClipOp::Reveal { fact, witnesses } => {
+                    let entry = known_by.entry(fact.clone()).or_default();
+                    if witnesses.is_empty() {
+                        entry.extend(present_in_clip.iter().cloned());
+                    } else {
+                        entry.extend(witnesses.iter().cloned());
+                    }
+                    reveal_origin
+                        .entry(fact.clone())
+                        .or_insert_with(|| (c.clip_id.clone(), lop.md_line));
+                }
+                ClipOp::TellFact { from, to, fact } => {
+                    if let Some(knowers) = known_by.get(fact) {
+                        if !knowers.contains(from) {
+                            let k_list: Vec<&str> = knowers.iter().map(String::as_str).collect();
+                            let reachable = copresence_path_exists(&copresent_adj, knowers, from);
+                            let reach_note = if reachable {
+                                "co-presence path exists, but no prior `@tell_fact`/`@share_notes` reached speaker"
+                            } else {
+                                "UNREACHABLE: no co-presence or disclosure path ever connected knowers to speaker"
+                            };
+                            diags.push(NleDiagnostic {
+                                pass: Cow::Borrowed("EPISTEMIC PROVENANCE VIOLATION"),
+                                severity: Cow::Borrowed("ERROR"),
+                                clip_id: c.clip_id.clone(),
+                                source_file: c.source_file.clone(),
+                                md_line: lop.md_line,
+                                message: format!(
+                                    "`{from}` discloses `{fact}` at story_time={} without having learned it (knowers: [{}])",
+                                    c.story_start,
+                                    k_list.join(", ")
+                                ),
+                                detail: reach_note.to_string(),
+                            });
+                        }
+                    }
+                    let entry = known_by.entry(fact.clone()).or_default();
+                    entry.insert(from.clone());
+                    entry.extend(to.iter().cloned());
+                    reveal_origin
+                        .entry(fact.clone())
+                        .or_insert_with(|| (c.clip_id.clone(), lop.md_line));
+                }
+                ClipOp::ShareNotes { from, to } => {
+                    let facts_from: Vec<String> = known_by
+                        .iter()
+                        .filter(|(_, ks)| ks.contains(from))
+                        .map(|(f, _)| f.clone())
+                        .collect();
+                    for f in facts_from {
+                        if let Some(ks) = known_by.get_mut(&f) {
+                            ks.extend(to.iter().cloned());
+                        }
+                    }
+                }
+                ClipOp::KnowRef { who, fact } => {
+                    match known_by.get(fact) {
+                        Some(knowers) if knowers.contains(who) => {}
+                        Some(knowers) => {
+                            let k_list: Vec<&str> = knowers.iter().map(String::as_str).collect();
+                            let reachable = copresence_path_exists(&copresent_adj, knowers, who);
+                            let origin = reveal_origin
+                                .get(fact)
+                                .map(|(cid, ln)| format!("revealed in `{cid}` (L{ln})"))
+                                .unwrap_or_else(|| "prior reveal".into());
+                            let reach_note = if reachable {
+                                format!("{origin}; co-presence path exists, but no explicit `@tell_fact`/`@share_notes` reached `{who}`")
+                            } else {
+                                format!("{origin}; UNREACHABLE: no co-presence or disclosure path ever connected [{}] to `{who}`", k_list.join(", "))
+                            };
+                            diags.push(NleDiagnostic {
+                                pass: Cow::Borrowed("EPISTEMIC PROVENANCE VIOLATION"),
+                                severity: Cow::Borrowed("ERROR"),
+                                clip_id: c.clip_id.clone(),
+                                source_file: c.source_file.clone(),
+                                md_line: lop.md_line,
+                                message: format!(
+                                    "`{who}` references `{fact}` at story_time={}, but `{fact}` is only known to [{}]",
+                                    c.story_start,
+                                    k_list.join(", ")
+                                ),
+                                detail: reach_note,
+                            });
+                        }
+                        None => {
+                            diags.push(NleDiagnostic {
+                                pass: Cow::Borrowed("EPISTEMIC PROVENANCE VIOLATION"),
+                                severity: Cow::Borrowed("ERROR"),
+                                clip_id: c.clip_id.clone(),
+                                source_file: c.source_file.clone(),
+                                md_line: lop.md_line,
+                                message: format!(
+                                    "`{who}` references `{fact}` at story_time={} before `{fact}` was revealed to anyone",
+                                    c.story_start
+                                ),
+                                detail: format!("Tag: @{}", lop.tag),
+                            });
                         }
                     }
                 }
@@ -3281,6 +3548,30 @@ pub fn clip_touched_tracks(c: &Clip) -> Vec<String> {
             | ClipOp::AttrMutate { who, trait_name, .. } => {
                 tracks.push(format!("attr:{who}.{trait_name}"));
             }
+            ClipOp::Reveal { fact, witnesses } => {
+                tracks.push(format!("prov:{fact}"));
+                for w in witnesses {
+                    tracks.push(format!("char:{w}"));
+                }
+            }
+            ClipOp::TellFact { from, to, fact } => {
+                tracks.push(format!("prov:{fact}"));
+                tracks.push(format!("char:{from}"));
+                for rec in to {
+                    tracks.push(format!("char:{rec}"));
+                }
+            }
+            ClipOp::ShareNotes { from, to } => {
+                tracks.push("prov:global_share".into());
+                tracks.push(format!("char:{from}"));
+                for rec in to {
+                    tracks.push(format!("char:{rec}"));
+                }
+            }
+            ClipOp::KnowRef { who, fact } => {
+                tracks.push(format!("prov:{fact}"));
+                tracks.push(format!("char:{who}"));
+            }
         }
     }
     tracks.sort_unstable();
@@ -3294,9 +3585,18 @@ pub fn clip_touched_tracks(c: &Clip) -> Vec<String> {
 ///      entity/setup/event/branch/loop tracks for all dirty clips.
 ///   3. Re-analyzes ONLY `recheck_slice` (0 clips if unchanged!) and merges with cached
 ///      diagnostics for clean components — guaranteeing identical diagnostics to full analysis.
+#[allow(dead_code)]
 pub fn analyze_timeline_incremental(
     clips: Vec<Clip>,
     cache_path: &Path,
+) -> Result<(TimelineReport, IncrementalDiff), String> {
+    analyze_timeline_incremental_with_options(clips, cache_path, AnalyzeOptions::default())
+}
+
+pub fn analyze_timeline_incremental_with_options(
+    clips: Vec<Clip>,
+    cache_path: &Path,
+    opts: AnalyzeOptions,
 ) -> Result<(TimelineReport, IncrementalDiff), String> {
     let t0 = Instant::now();
     let mut prev_hashes: HashMap<String, String> = HashMap::new();
@@ -3492,7 +3792,7 @@ pub fn analyze_timeline_incremental(
                 ops: dist_ops,
             });
         }
-        let slice_report = analyze_timeline(slice_clips);
+        let slice_report = analyze_timeline_with_options(slice_clips, opts);
 
         let mut merged_diags: Vec<NleDiagnostic> = prev_diags
             .into_iter()
@@ -3511,7 +3811,7 @@ pub fn analyze_timeline_incremental(
             elapsed_us: t0.elapsed().as_micros(),
         }
     } else {
-        let mut full = analyze_timeline(clips);
+        let mut full = analyze_timeline_with_options(clips, opts);
         full.elapsed_us = t0.elapsed().as_micros();
         full
     };
@@ -4077,6 +4377,70 @@ mod tests {
         let rep = analyze_timeline(parse_segmented_timeline(&md_uaf));
         let passes: Vec<&str> = rep.diagnostics.iter().map(|d| d.pass.as_ref()).collect();
         assert!(passes.contains(&"FABULA ARTIFACT DESTRUCTION VIOLATION"), "{passes:?}");
+        assert_eq!(rep.error_count, 1);
+    }
+
+    #[test]
+    fn strict_moves_only_allows_implicit_first_hold_and_catches_use_after_move_and_destroy() {
+        let md = r#"
+<!-- @clip c1 [10..20] @ Hall -->
+<!-- @transfer chapel_key: VanHelsing -> Arthur -->
+<!-- @scene_break -->
+
+<!-- @clip c2 [30..40] @ Chapel -->
+<!-- @use Arthur: chapel_key -->
+<!-- @scene_break -->
+"#;
+        // Default strict mode flags missing prior `@hold` on both `@transfer` and `@use`
+        assert_eq!(analyze_timeline(parse_segmented_timeline(md)).error_count, 2);
+        // `strict_moves_only` accepts implicit first-mention transfer cleanly
+        let opts = AnalyzeOptions { strict_moves_only: true };
+        assert_eq!(
+            analyze_timeline_with_options(parse_segmented_timeline(md), opts).error_count,
+            0
+        );
+
+        // True use-after-move (`VanHelsing` still uses `chapel_key` after giving it to `Arthur`) IS caught!
+        let md_uam = format!(
+            "{md}\n<!-- @clip c3 [50..60] @ Crypt -->\n<!-- @use VanHelsing: chapel_key -->\n<!-- @scene_break -->\n"
+        );
+        let rep = analyze_timeline_with_options(parse_segmented_timeline(&md_uam), opts);
+        let passes: Vec<&str> = rep.diagnostics.iter().map(|d| d.pass.as_ref()).collect();
+        assert!(passes.contains(&"FABULA DEF-USE / OWNERSHIP VIOLATION"), "{passes:?}");
+        assert_eq!(rep.error_count, 1);
+    }
+
+    #[test]
+    fn pass7_provenance_tracks_reveal_tell_share_notes_and_catches_unreachable_leak() {
+        let md_clean = r#"
+<!-- @clip c1 [10..20] @ Castle -->
+<!-- @reveal boxes_at_carfax: Jonathan -->
+<!-- @scene_break -->
+
+<!-- @clip c2 [30..40] @ Exeter -->
+<!-- @tell_fact Jonathan -> Mina: boxes_at_carfax -->
+<!-- @share_notes Mina -> Seward, VanHelsing -->
+<!-- @scene_break -->
+
+<!-- @clip c3 [50..60] @ Carfax -->
+<!-- @know_ref VanHelsing: boxes_at_carfax -->
+<!-- @scene_break -->
+"#;
+        assert_eq!(analyze_timeline(parse_segmented_timeline(md_clean)).error_count, 0);
+
+        let md_leak = r#"
+<!-- @clip c1 [10..20] @ Castle -->
+<!-- @reveal secret_vault_code: Jonathan -->
+<!-- @scene_break -->
+
+<!-- @clip c2 [30..40] @ London -->
+<!-- @know_ref Seward: secret_vault_code -->
+<!-- @scene_break -->
+"#;
+        let rep = analyze_timeline(parse_segmented_timeline(md_leak));
+        let passes: Vec<&str> = rep.diagnostics.iter().map(|d| d.pass.as_ref()).collect();
+        assert!(passes.contains(&"EPISTEMIC PROVENANCE VIOLATION"), "{passes:?}");
+        assert!(rep.diagnostics[0].detail.contains("UNREACHABLE"), "{:?}", rep.diagnostics);
         assert_eq!(rep.error_count, 1);
     }
 }

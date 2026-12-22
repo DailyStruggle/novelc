@@ -54,7 +54,9 @@ To auto-annotate an untagged raw Markdown draft locally (using loopback Ollama `
 ```bash
 python3 adapters/extract_prose.py path/to/raw_chapter.md --check
 python3 adapters/extract_prose.py path/to/raw_chapter.md --offline --check
-python3 adapters/discover_anomalies.py path/to/novel.txt --model gemma4:31b
+python3 adapters/discover_anomalies.py path/to/novel.txt --mode calendar --prefilter --model gemma4:31b
+python3 adapters/discover_anomalies.py path/to/novel.txt --mode ownership --prefilter --rustc --model gemma4:31b
+python3 adapters/discover_anomalies.py path/to/novel.txt --mode provenance --prefilter --model gemma4:31b
 ```
 
 To run the `chapter!` proc-macro and social-circle typestate examples:
@@ -93,7 +95,8 @@ cargo run -p prose-macros --bin social_circle_typestate
 | Spatial-temporal travel bounds & capability gating (`@distance`, `@establish`, `@transit`) | Cross-continent travel bounds vs. previously established transport mechanisms | Impossible travel below `@distance` or unestablished deus-ex-machina `@transit` |
 | Concurrent-self overlap policy (`@concurrent_self <who>: forbid_colocate\|allow_colocate`) | Time-loop / clone self-overlap rules across distinct or shared locations | Same-location self-collision when `forbid_colocate` is declared |
 | Capability-gated revival & permanent destruction (`@revive`, `@destroy`) | Revival requiring established mechanism; permanent artifact consumption | Unestablished revival, duplicate destruction, or post-destruction reuse |
-| Calendar SAT, duration delta, age & trait drift (`@date_bind`, `@calendar_anchor`, `@date_delta`, `@age`, `@attr`) | Gregorian / mod-7 calendar consistency, elapsed duration math, linear aging, immutable traits | Weekday mismatch, mod-7 calendar conflict, duration contradiction, age/trait drift |
+| Calendar SAT, duration delta, age & trait drift (`@date_bind`, `@calendar_anchor`, `@date_delta`, `@age`, `@attr`) | Gregorian / Julian / mod-7 calendar consistency, elapsed duration math, linear aging, immutable traits | Weekday mismatch, mod-7 calendar conflict, duration contradiction, age/trait drift |
+| Shared borrow & information-flow provenance (`@borrow_read`, `--strict-moves-only`, `@reveal`, `@tell_fact`, `@share_notes`, `@know_ref`) | Non-owner shared reads (`&Item`), implicit-first-hold raw-prose move checking, and who-could-know reachability | Post-destruction read (use-after-free), use-after-move, unreachable epistemic provenance leak |
 | `#![deny(unsafe_code)]` | Causal realism vs. explicit exceptions | Denied `unsafe` block unless `--allow-cheats` is passed |
 
 ## Scope: Structural Invariants vs. Literary Craft

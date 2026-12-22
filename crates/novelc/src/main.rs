@@ -1251,8 +1251,9 @@ fn lower_markdown(
             }
             "clip" | "location" | "distance" | "establish" | "transit" | "concurrent_self"
             | "revive" | "branch" | "merge" | "loop" | "loop_back" | "calendar_anchor"
-            | "date_bind" | "date_delta" | "age" | "attr" | "mutate_attr" => {
-                // Analyzed by `novelc timeline` (NLE/CFG/Pass-6 solver); no-op in linear `novelc check`
+            | "date_bind" | "date_delta" | "age" | "attr" | "mutate_attr" | "reveal"
+            | "tell_fact" | "share_notes" | "know_ref" => {
+                // Analyzed by `novelc timeline` (NLE/CFG/Pass-6/Pass-7 solver); no-op in linear `novelc check`
             }
             _ => {
                 emit_line(
@@ -1534,11 +1535,14 @@ fn print_timeline_json(
 
 fn run_timeline_cmd(args: &[String]) -> ExitCode {
     if args.len() < 3 {
-        eprintln!("Usage: novelc timeline <manuscript.md|chapters_dir/> [--reorder clip1,clip2,...] [--from-otio in.otio.json] [--export-otio out.otio.json] [--incremental-cache cache.json] [--json]");
+        eprintln!("Usage: novelc timeline <manuscript.md|chapters_dir/> [--reorder clip1,clip2,...] [--from-otio in.otio.json] [--export-otio out.otio.json] [--incremental-cache cache.json] [--strict-moves-only] [--json]");
         return ExitCode::from(2);
     }
     let md_path = PathBuf::from(&args[2]);
     let as_json = args.iter().any(|a| a == "--json");
+    let opts = nle::AnalyzeOptions {
+        strict_moves_only: args.iter().any(|a| a == "--strict-moves-only"),
+    };
     let mut clips = match nle::parse_segmented_timeline_path(&md_path) {
         Ok(c) => c,
         Err(e) => {
@@ -1584,7 +1588,7 @@ fn run_timeline_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         };
         let cache_p = PathBuf::from(cache_str);
-        match nle::analyze_timeline_incremental(clips, &cache_p) {
+        match nle::analyze_timeline_incremental_with_options(clips, &cache_p, opts) {
             Ok((rep, diff)) => (rep, Some(diff)),
             Err(e) => {
                 eprintln!("novelc timeline: incremental cache error: {e}");
@@ -1592,7 +1596,7 @@ fn run_timeline_cmd(args: &[String]) -> ExitCode {
             }
         }
     } else {
-        (nle::analyze_timeline(clips), None)
+        (nle::analyze_timeline_with_options(clips, opts), None)
     };
 
     let md_name = md_path

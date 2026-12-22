@@ -28,6 +28,79 @@ from typing import Any
 DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434/api/chat"
 DEFAULT_MODEL = "gemma4:31b"
 
+_PROVENANCE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["deaths", "reveals", "disclosures", "knowledge_refs"],
+    "properties": {
+        "deaths": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["who", "quote"],
+                "properties": {
+                    "who": {"type": "string"},
+                    "quote": {"type": "string"},
+                },
+            },
+        },
+        "reveals": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["fact", "witnesses", "quote"],
+                "properties": {
+                    "fact": {"type": "string"},
+                    "witnesses": {"type": "array", "items": {"type": "string"}},
+                    "quote": {"type": "string"},
+                },
+            },
+        },
+        "disclosures": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["from", "to", "fact", "quote"],
+                "properties": {
+                    "from": {"type": "string"},
+                    "to": {"type": "array", "items": {"type": "string"}},
+                    "fact": {"type": "string"},
+                    "quote": {"type": "string"},
+                },
+            },
+        },
+        "knowledge_refs": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["who", "fact", "quote"],
+                "properties": {
+                    "who": {"type": "string"},
+                    "fact": {"type": "string"},
+                    "quote": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+_PROVENANCE_SYSTEM_PROMPT = (
+    "You extract ONLY explicit information-flow and mortality facts from a fiction excerpt.\n"
+    "Reuse exact canonical snake_case IDs from the SYMBOL TABLE for already-seen characters and facts.\n"
+    "1. `deaths`: ONLY when a specific NAMED character literally dies in this excerpt (the character's name must appear in the quote).\n"
+    "2. `reveals`: ONLY major plot secrets/discoveries revealed or witnessed in this excerpt (`fact` = descriptive snake_case slug, `witnesses` = characters directly present).\n"
+    "3. `disclosures`: ONLY explicit letters, diaries, conversations, or note-sharing where `from` tells `to` about `fact` (use `fact='ALL_NOTES'` when sharing full diaries/journals).\n"
+    "4. `knowledge_refs`: ONLY when a character `who` explicitly mentions, acts on, or relies on a specific secret `fact` from the SYMBOL TABLE.\n"
+    "CRITICAL: Every item MUST include `quote`: an exact verbatim substring (>= 15 chars) from the excerpt. Keep concise (<= 10 events/chunk)."
+)
+
+_GENERIC_CLASS_NOUNS = frozenset({
+    "letter", "letters", "key", "keys", "paper", "papers", "note_paper", "notepaper",
+    "note", "notes", "crucifix", "box", "boxes", "ring", "knife", "gun", "pistol",
+    "revolver", "book", "journal", "diary", "document", "documents", "coin", "coins",
+    "vial", "bottle", "envelope", "packet", "bag", "chest", "portrait", "picture",
+    "photograph", "watch", "card", "receipt", "telegram", "memorandum",
+})
+
 _OWNERSHIP_SCHEMA: dict[str, Any] = {
     "type": "object",
     "required": ["item_events", "mortality_events", "liveness_events", "epistemic_events"],
@@ -94,7 +167,9 @@ _OWNERSHIP_SCHEMA: dict[str, Any] = {
 _OWNERSHIP_SYSTEM_PROMPT = (
     "You extract ONLY explicit, literal, plot-significant resource, mortality, promise/setup, and secret events from fiction.\n"
     "Do NOT guess plot holes. Reuse exact canonical snake_case IDs from the provided SYMBOL TABLE whenever referring to an already-seen entity.\n"
-    "1. `item_events`: ONLY unique, plot-significant physical objects (a specific letter, journal, key, will, ring, weapon, photograph, portrait, vial, crucifix, box, diamond, memorandum). "
+    "1. `item_events`: ONLY unique, plot-significant physical objects. ALWAYS qualify item IDs with owner/origin/modifier "
+    "(e.g. `bistritz_peasant_crucifix`, `van_helsing_gold_crucifix`, `lucy_breast_memorandum`, `carfax_chapel_key`) — "
+    "NEVER use bare generic class nouns like `crucifix`, `letter`, `note_paper`, `key`, `box`, `paper`, `ring`, `book`! "
     "Ignore mundane generic props (chairs, doors, tea, coats). "
     "`kind='hold'` when `actor` first acquires/takes/picks up `item`; `kind='transfer'` when `actor` hands/gives/mails `item` to `to_actor`; "
     "`kind='use'` when `actor` exclusively wields/fires/unlocks/spends `item` (must own it); `kind='borrow_read'` when `actor` merely reads/inspects an item held by someone else (shared `&Item` borrow); `kind='destroy'` when `actor` burns/smashes/destroys `item` permanently.\n"
@@ -298,16 +373,24 @@ def prefilter_text(text: str) -> tuple[str, dict[str, int]]:
     out: list[str] = []
     cur_head = ""
     emitted_head = ""
+    active_year = ""
     kept_paras = 0
     for st_ln, p in paras:
         if _PRE_HEAD_RE.match(p) and len(p) < 120:
             cur_head = p
+            myh = _PRE_YEAR_RE.search(p)
+            if myh:
+                active_year = myh.group(0)
             continue
+        my = _PRE_YEAR_RE.findall(p)
+        if my:
+            active_year = my[-1]
         if _is_signal_para(p):
             if cur_head and cur_head != emitted_head:
                 out.append(f"\n=== {cur_head} ===")
                 emitted_head = cur_head
-            out.append(f"[L{st_ln}] {_window_long_para(p)}")
+            yr_tag = f" | active_year={active_year}" if active_year else ""
+            out.append(f"[L{st_ln}{yr_tag}] {_window_long_para(p)}")
             kept_paras += 1
 
     filtered = "\n\n".join(out) + "\n"
@@ -468,7 +551,7 @@ def build_verified_ownership_markdown(
             to_actor = _slug(str(it.get("to_actor") or ""))
             item = _slug(str(it.get("item") or ""))
             q = str(it.get("quote") or "").strip()
-            if not actor or not item:
+            if not actor or not item or item in _GENERIC_CLASS_NOUNS:
                 continue
             if not _quote_grounded(q, chunk):
                 stats["rejected_ungrounded"] += 1
@@ -572,6 +655,158 @@ def build_verified_ownership_markdown(
         out.append(f"<!-- @cast {', '.join(all_actors)} -->\n")
     out.extend(clip_blocks)
     return "\n".join(out) + "\n", stats
+
+
+def extract_provenance_ollama(
+    chunk: str,
+    symbol_table: dict[str, list[str]],
+    *,
+    endpoint: str = DEFAULT_OLLAMA_ENDPOINT,
+    model: str = DEFAULT_MODEL,
+    timeout: float = 180.0,
+) -> dict[str, Any]:
+    safe_ep = _assert_loopback(endpoint)
+    sym_summary = (
+        f"CURRENT SYMBOL TABLE (reuse these exact snake_case IDs):\n"
+        f"- characters: {', '.join(symbol_table['characters'][-40:]) or '(none yet)'}\n"
+        f"- facts: {', '.join(symbol_table['facts'][-40:]) or '(none yet)'}\n\n"
+    )
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": _PROVENANCE_SYSTEM_PROMPT},
+            {"role": "user", "content": f"{sym_summary}Extract verbatim-quoted provenance events:\n\n{chunk}"},
+        ],
+        "stream": False,
+        "think": False,
+        "format": _PROVENANCE_SCHEMA,
+        "options": {"temperature": 0.0, "num_ctx": 16384},
+    }
+    req = urllib.request.Request(
+        safe_ep,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    content = str((raw.get("message") or {}).get("content") or "{}").strip()
+    return json.loads(content)
+
+
+def scan_post_death_appearances(
+    full_text: str,
+    confirmed_deaths: list[tuple[str, int, str]],
+) -> list[dict[str, Any]]:
+    """Deterministic full-book scan across ALL remaining paragraphs after each confirmed death
+    to catch post-death dialogue/action (use-after-free) even in un-prefiltered mundane scenes."""
+    lines = full_text.splitlines()
+    findings: list[dict[str, Any]] = []
+    speech_verbs = r"(?:said|asked|replied|answered|cried|whispered|murmured|exclaimed|returned|walked|entered|smiled|opened|laughed)"
+    past_ctx = re.compile(r"\b(?:had|used\s+to|remembered|recalled|before\s+his\s+death|before\s+her\s+death|ghost|dream|vision)\b", re.I)
+
+    for who_slug, death_line, _q in confirmed_deaths:
+        tokens = [t for t in who_slug.split("_") if len(t) >= 4]
+        if not tokens:
+            continue
+        name_pat = "|".join(re.escape(t.capitalize()) for t in tokens)
+        act_re = re.compile(
+            rf'(?:["\u201c][^"\u201d]{{3,220}}["\u201d]\s*,?\s*(?:{speech_verbs}\s+)?(?:{name_pat})\b|\b(?:{name_pat})\s+{speech_verbs}\b)'
+        )
+        # Skip 40 lines right after death (funeral/reaction scene)
+        for ln_no in range(min(len(lines), death_line + 40), len(lines)):
+            ln = lines[ln_no]
+            if act_re.search(ln) and not past_ctx.search(ln):
+                findings.append({
+                    "who": who_slug,
+                    "death_line": death_line,
+                    "reappear_line": ln_no + 1,
+                    "snippet": ln.strip()[:140],
+                })
+                break
+    return findings
+
+
+def build_verified_provenance_markdown(
+    chunks: list[tuple[int, str]],
+    chunk_events: list[dict[str, Any]],
+) -> tuple[str, dict[str, int], list[tuple[str, int, str]]]:
+    out: list[str] = ["# Neuro-Symbolic Verified Information-Flow Provenance Stream\n"]
+    stats = {"accepted": 0, "rejected_ungrounded": 0}
+    confirmed_deaths: list[tuple[str, int, str]] = []
+    seen_dead: set[str] = set()
+
+    for idx, ((start_ln, chunk), evs) in enumerate(zip(chunks, chunk_events), 1):
+        t0 = idx * 20
+        clip_lines: list[str] = [f"<!-- @clip chunk_{idx:03d} [{t0}..{t0 + 10}] @ Chunk_{idx} -->"]
+        has_ops = False
+
+        for d in evs.get("deaths") or []:
+            who = _slug(str(d.get("who") or ""))
+            q = str(d.get("quote") or "").strip()
+            if not who or not _quote_grounded(q, chunk):
+                stats["rejected_ungrounded"] += 1
+                continue
+            tokens = [t for t in who.split("_") if len(t) >= 3]
+            if tokens and not any(t in _norm_ws(q) for t in tokens):
+                stats["rejected_ungrounded"] += 1
+                continue
+            clip_lines.append(f"<!-- @die {who} -->")
+            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            if who not in seen_dead:
+                seen_dead.add(who)
+                confirmed_deaths.append((who, start_ln, q))
+            stats["accepted"] += 1
+            has_ops = True
+
+        for r in evs.get("reveals") or []:
+            fact = _slug(str(r.get("fact") or ""))
+            wits = [_slug(str(w)) for w in (r.get("witnesses") or []) if _slug(str(w))]
+            q = str(r.get("quote") or "").strip()
+            if not fact or not wits or not _quote_grounded(q, chunk):
+                stats["rejected_ungrounded"] += 1
+                continue
+            clip_lines.append(f"<!-- @reveal {fact}: {', '.join(wits)} -->")
+            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            stats["accepted"] += 1
+            has_ops = True
+
+        for disc in evs.get("disclosures") or []:
+            frm = _slug(str(disc.get("from") or ""))
+            tos = [_slug(str(w)) for w in (disc.get("to") or []) if _slug(str(w))]
+            fact_raw = str(disc.get("fact") or "").strip()
+            q = str(disc.get("quote") or "").strip()
+            if not frm or not tos or not _quote_grounded(q, chunk):
+                stats["rejected_ungrounded"] += 1
+                continue
+            if fact_raw.upper() == "ALL_NOTES":
+                clip_lines.append(f"<!-- @share_notes {frm} -> {', '.join(tos)} -->")
+            else:
+                fact = _slug(fact_raw)
+                if not fact:
+                    continue
+                clip_lines.append(f"<!-- @tell_fact {frm} -> {', '.join(tos)}: {fact} -->")
+            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            stats["accepted"] += 1
+            has_ops = True
+
+        for kr in evs.get("knowledge_refs") or []:
+            who = _slug(str(kr.get("who") or ""))
+            fact = _slug(str(kr.get("fact") or ""))
+            q = str(kr.get("quote") or "").strip()
+            if not who or not fact or not _quote_grounded(q, chunk):
+                stats["rejected_ungrounded"] += 1
+                continue
+            clip_lines.append(f"<!-- @know_ref {who}: {fact} -->")
+            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            stats["accepted"] += 1
+            has_ops = True
+
+        if has_ops:
+            clip_lines.append("<!-- @scene_break -->\n")
+            out.append("\n".join(clip_lines))
+
+    return "\n".join(out) + "\n", stats, confirmed_deaths
 
 
 def chunk_text(text: str, *, max_words: int = 2400) -> list[tuple[int, str]]:
@@ -740,8 +975,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("input", help="Path to raw .txt or .md novel/story.")
     ap.add_argument("--start-marker", default="", help="Optional substring to begin scanning from.")
     ap.add_argument("--end-marker", default="", help="Optional substring to stop scanning at.")
-    ap.add_argument("--mode", choices=["calendar", "ownership"], default="calendar", help="Discovery mode: `calendar` (Pass 6 dates/ages/traits) or `ownership` (Passes 1-5 borrow-checker use-after-move, use-after-free, unused setups, epistemic taint).")
+    ap.add_argument("--mode", choices=["calendar", "ownership", "provenance"], default="calendar", help="Discovery mode: `calendar` (Pass 6 dates/ages/traits), `ownership` (Passes 1-5 borrow-checker use-after-move/use-after-free/unused-setups), or `provenance` (Pass 7 information-flow reachability + full-book post-death scan).")
     ap.add_argument("--rustc", action="store_true", help="Also compile the verified stream through `novelc check` (`rustc --emit=metadata`) for E0382 / unused-variable proofs.")
+    ap.add_argument("--strict-moves-only", action="store_true", help="Allow implicit first-mention `@hold` and report only true use-after-move / use-after-destroy errors (auto-enabled in `--mode ownership`).")
     ap.add_argument("--max-words", type=int, default=2400, help="Words per extraction window.")
     ap.add_argument("--max-chunks", type=int, default=0, help="Optional cap on chunks processed (0 = all).")
     ap.add_argument("--prefilter", action="store_true", help="Stage 1 deterministic prefilter (compress 500k-word epics 10-30x before LLM extraction).")
@@ -751,22 +987,24 @@ def main(argv: list[str] | None = None) -> int:
     ns = ap.parse_args(argv)
 
     in_path = pathlib.Path(ns.input).expanduser().resolve()
-    text = in_path.read_text(encoding="utf-8", errors="replace")
+    full_text = in_path.read_text(encoding="utf-8", errors="replace")
     if ns.start_marker:
-        si = text.find(ns.start_marker)
+        si = full_text.find(ns.start_marker)
         if si >= 0:
-            text = text[si:]
+            full_text = full_text[si:]
     if ns.end_marker:
-        ei = text.find(ns.end_marker)
+        ei = full_text.find(ns.end_marker)
         if ei > 0:
-            text = text[:ei]
+            full_text = full_text[:ei]
+    text = full_text
 
     if ns.prefilter:
         g_s = text.find("*** START OF")
         g_e = text.find("*** END OF")
         if g_s >= 0 and g_e > g_s:
             text = text[g_s:g_e]
-        if ns.mode == "ownership":
+            full_text = text
+        if ns.mode in ("ownership", "provenance"):
             text, pstats = prefilter_ownership_text(text)
         else:
             text, pstats = prefilter_text(text)
@@ -782,6 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"Scanning {in_path.name} [mode={ns.mode}]: {len(text.split()):,} words across {len(chunks)} chunk(s) using {ns.model}...")
     all_facts: list[dict[str, Any]] = []
+    confirmed_deaths: list[tuple[str, int, str]] = []
     t0 = time.perf_counter()
 
     if ns.mode == "ownership":
@@ -798,7 +1037,9 @@ def main(argv: list[str] | None = None) -> int:
             for it in evs.get("item_events") or []:
                 _add_sym("characters", str(it.get("actor") or ""))
                 _add_sym("characters", str(it.get("to_actor") or ""))
-                _add_sym("items", str(it.get("item") or ""))
+                item_s = _slug(str(it.get("item") or ""))
+                if item_s and item_s not in _GENERIC_CLASS_NOUNS:
+                    _add_sym("items", item_s)
             for mv in evs.get("mortality_events") or []:
                 w = str(mv.get("who") or "")
                 _add_sym("characters", w)
@@ -813,6 +1054,36 @@ def main(argv: list[str] | None = None) -> int:
             n_raw = sum(len(evs.get(k) or []) for k in ("item_events", "mortality_events", "liveness_events", "epistemic_events"))
             print(f"  chunk {i}/{len(chunks)}: {n_raw} candidate event(s) in {time.perf_counter() - tc0:.1f}s [syms: {len(sym['characters'])}c/{len(sym['items'])}i/{len(sym['setups'])}s]")
         md, stats = build_verified_ownership_markdown(chunks, all_facts)
+    elif ns.mode == "provenance":
+        sym_p: dict[str, list[str]] = {"characters": [], "facts": []}
+        def _add_psym(bucket: str, val: str) -> None:
+            v = _slug(val)
+            if v and v not in sym_p[bucket]:
+                sym_p[bucket].append(v)
+
+        for i, (_ln, ch) in enumerate(chunks, 1):
+            tc0 = time.perf_counter()
+            evs = extract_provenance_ollama(ch, sym_p, endpoint=ns.endpoint, model=ns.model)
+            all_facts.append(evs)
+            for d in evs.get("deaths") or []:
+                _add_psym("characters", str(d.get("who") or ""))
+            for r in evs.get("reveals") or []:
+                _add_psym("facts", str(r.get("fact") or ""))
+                for w in r.get("witnesses") or []:
+                    _add_psym("characters", str(w))
+            for disc in evs.get("disclosures") or []:
+                _add_psym("characters", str(disc.get("from") or ""))
+                for w in disc.get("to") or []:
+                    _add_psym("characters", str(w))
+                f_raw = str(disc.get("fact") or "")
+                if f_raw.upper() != "ALL_NOTES":
+                    _add_psym("facts", f_raw)
+            for kr in evs.get("knowledge_refs") or []:
+                _add_psym("characters", str(kr.get("who") or ""))
+                _add_psym("facts", str(kr.get("fact") or ""))
+            n_raw = sum(len(evs.get(k) or []) for k in ("deaths", "reveals", "disclosures", "knowledge_refs"))
+            print(f"  chunk {i}/{len(chunks)}: {n_raw} provenance event(s) in {time.perf_counter() - tc0:.1f}s [syms: {len(sym_p['characters'])}c/{len(sym_p['facts'])}f]")
+        md, stats, confirmed_deaths = build_verified_provenance_markdown(chunks, all_facts)
     else:
         for i, (_ln, ch) in enumerate(chunks, 1):
             tc0 = time.perf_counter()
@@ -830,12 +1101,21 @@ def main(argv: list[str] | None = None) -> int:
         f"(total extract={time.perf_counter() - t0:.1f}s)"
     )
 
+    if confirmed_deaths:
+        reapps = scan_post_death_appearances(full_text, confirmed_deaths)
+        print(f"Full-book post-death cast scan ({len(confirmed_deaths)} confirmed death(s)): {len(reapps)} candidate reappearance(s)")
+        for r in reapps:
+            print(f"  [POST-DEATH CANDIDATE] `{r['who']}` died ~L{r['death_line']}, active at L{r['reappear_line']}: {r['snippet']}")
+
     repo_root = pathlib.Path(__file__).resolve().parents[1]
     novelc_bin = repo_root / "target" / "release" / "novelc"
     if not novelc_bin.is_file():
         subprocess.run(["cargo", "build", "--release", "-p", "novelc", "-q"], cwd=str(repo_root), check=True)
 
-    proc = subprocess.run([str(novelc_bin), "timeline", str(out_path)], cwd=str(repo_root), check=False)
+    tl_cmd = [str(novelc_bin), "timeline", str(out_path)]
+    if ns.strict_moves_only or ns.mode == "ownership":
+        tl_cmd.append("--strict-moves-only")
+    proc = subprocess.run(tl_cmd, cwd=str(repo_root), check=False)
     if ns.rustc:
         print("\n--- RUSTC (`novelc check`) BORROW-CHECKER PASS ---")
         subprocess.run([str(novelc_bin), "check", str(out_path), "--summary-only"], cwd=str(repo_root), check=False)
