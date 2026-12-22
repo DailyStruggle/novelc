@@ -1443,20 +1443,78 @@ fn check_manuscript(
     false
 }
 
+fn print_timeline_json(
+    target_name: &str,
+    report: &nle::TimelineReport,
+    inc_diff: Option<&nle::IncrementalDiff>,
+) {
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str(&format!("  \"target\": \"{}\",\n", nle::json_esc(target_name)));
+    out.push_str(&format!("  \"clips\": {},\n", report.clips.len()));
+    out.push_str(&format!("  \"errors\": {},\n", report.error_count));
+    out.push_str(&format!("  \"warnings\": {},\n", report.warn_count));
+    out.push_str(&format!("  \"elapsed_us\": {},\n", report.elapsed_us));
+    if let Some(d) = inc_diff {
+        out.push_str(&format!(
+            "  \"incremental\": {{\"cache_hit\": {}, \"used_slice_fast_path\": {}, \"unchanged\": {}, \"dirty\": {}, \"removed\": {}, \"recheck_slice\": {}, \"affected_tracks\": {}}},\n",
+            d.cache_hit,
+            d.used_slice_fast_path,
+            d.unchanged_clips.len(),
+            d.dirty_clips.len(),
+            d.removed_clips.len(),
+            d.recheck_slice.len(),
+            d.affected_tracks.len()
+        ));
+    } else {
+        out.push_str("  \"incremental\": null,\n");
+    }
+    out.push_str("  \"diagnostics\": [\n");
+    for (i, d) in report.diagnostics.iter().enumerate() {
+        let comma = if i + 1 < report.diagnostics.len() { "," } else { "" };
+        out.push_str(&format!(
+            "    {{\"severity\": \"{}\", \"pass\": \"{}\", \"clip_id\": \"{}\", \"source_file\": \"{}\", \"md_line\": {}, \"message\": \"{}\", \"detail\": \"{}\"}}{comma}\n",
+            nle::json_esc(&d.severity),
+            nle::json_esc(&d.pass),
+            nle::json_esc(&d.clip_id),
+            nle::json_esc(&d.source_file),
+            d.md_line,
+            nle::json_esc(&d.message),
+            nle::json_esc(&d.detail),
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    print!("{out}");
+}
+
 fn run_timeline_cmd(args: &[String]) -> ExitCode {
     if args.len() < 3 {
-        eprintln!("Usage: novelc timeline <manuscript.md> [--reorder clip1,clip2,...] [--export-otio out.otio.json]");
+        eprintln!("Usage: novelc timeline <manuscript.md|chapters_dir/> [--reorder clip1,clip2,...] [--from-otio in.otio.json] [--export-otio out.otio.json] [--incremental-cache cache.json] [--json]");
         return ExitCode::from(2);
     }
     let md_path = PathBuf::from(&args[2]);
-    let md_text = match fs::read_to_string(&md_path) {
-        Ok(t) => t,
+    let as_json = args.iter().any(|a| a == "--json");
+    let mut clips = match nle::parse_segmented_timeline_path(&md_path) {
+        Ok(c) => c,
         Err(e) => {
-            eprintln!("novelc timeline: failed to read {}: {e}", md_path.display());
+            eprintln!("novelc timeline: {e}");
             return ExitCode::from(1);
         }
     };
-    let mut clips = nle::parse_segmented_timeline(&md_text);
+    if let Some(pos) = args.iter().position(|a| a == "--from-otio") {
+        let Some(otio_in) = args.get(pos + 1) else {
+            eprintln!("novelc timeline: --from-otio requires a file path");
+            return ExitCode::from(2);
+        };
+        let in_p = PathBuf::from(otio_in);
+        match nle::apply_otio_cut_list(clips, &in_p) {
+            Ok(imported) => clips = imported,
+            Err(e) => {
+                eprintln!("novelc timeline: OTIO import failed: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
     if let Some(pos) = args.iter().position(|a| a == "--reorder") {
         if let Some(order_str) = args.get(pos + 1) {
             let order: Vec<String> = order_str
@@ -1475,15 +1533,59 @@ fn run_timeline_cmd(args: &[String]) -> ExitCode {
         }
     }
 
-    let report = nle::analyze_timeline(clips);
+    let (report, inc_diff) = if let Some(pos) = args.iter().position(|a| a == "--incremental-cache") {
+        let Some(cache_str) = args.get(pos + 1) else {
+            eprintln!("novelc timeline: --incremental-cache requires a file path");
+            return ExitCode::from(2);
+        };
+        let cache_p = PathBuf::from(cache_str);
+        match nle::analyze_timeline_incremental(clips, &cache_p) {
+            Ok((rep, diff)) => (rep, Some(diff)),
+            Err(e) => {
+                eprintln!("novelc timeline: incremental cache error: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        (nle::analyze_timeline(clips), None)
+    };
+
     let md_name = md_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("manuscript.md");
 
+    if let Some(pos) = args.iter().position(|a| a == "--export-otio") {
+        if let Some(otio_out) = args.get(pos + 1) {
+            let out_p = PathBuf::from(otio_out);
+            if let Err(e) = nle::export_otio_json(&report, md_name, &out_p) {
+                eprintln!("novelc timeline: OTIO export failed: {e}");
+                return ExitCode::from(1);
+            }
+            if !as_json {
+                println!("Exported OpenTimelineIO clip graph: {}", out_p.display());
+            }
+        }
+    }
+
+    if as_json {
+        print_timeline_json(md_name, &report, inc_diff.as_ref());
+        return if report.error_count == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        };
+    }
+
     println!("================================================================");
     println!("  NOVELC NLE SEGMENTED DATAFLOW ANALYZER :: {md_name}");
-    println!("  Clips: {} | Errors: {} | Syuzhet Notes: {}", report.clips.len(), report.error_count, report.warn_count);
+    println!(
+        "  Clips: {} | Errors: {} | Syuzhet Notes: {} | Analysis: {} us",
+        report.clips.len(),
+        report.error_count,
+        report.warn_count,
+        report.elapsed_us
+    );
     println!("================================================================");
     println!("Discourse Track (Syuzhet -> Fabula intervals):");
     for c in &report.clips {
@@ -1499,16 +1601,24 @@ fn run_timeline_cmd(args: &[String]) -> ExitCode {
         );
     }
 
-    if let Some(pos) = args.iter().position(|a| a == "--export-otio") {
-        if let Some(otio_out) = args.get(pos + 1) {
-            let out_p = PathBuf::from(otio_out);
-            match nle::export_otio_json(&report, md_name, &out_p) {
-                Ok(()) => println!("\nExported OpenTimelineIO clip graph: {}", out_p.display()),
-                Err(e) => {
-                    eprintln!("novelc timeline: OTIO export failed: {e}");
-                    return ExitCode::from(1);
-                }
-            }
+    if let Some(diff) = &inc_diff {
+        println!(
+            "\nIncremental Dirty-Slice Cache ({}, fast_path={}): unchanged={} | dirty={} | removed={} | recheck_slice={}",
+            if diff.cache_hit { "warm" } else { "cold" },
+            diff.used_slice_fast_path,
+            diff.unchanged_clips.len(),
+            diff.dirty_clips.len(),
+            diff.removed_clips.len(),
+            diff.recheck_slice.len()
+        );
+        if !diff.dirty_clips.is_empty() {
+            println!("  Dirty clips:     {}", diff.dirty_clips.join(", "));
+        }
+        if !diff.affected_tracks.is_empty() {
+            println!("  Affected tracks: {}", diff.affected_tracks.join(", "));
+        }
+        if !diff.recheck_slice.is_empty() {
+            println!("  Recheck slice:   {}", diff.recheck_slice.join(", "));
         }
     }
 
@@ -1519,13 +1629,18 @@ fn run_timeline_cmd(args: &[String]) -> ExitCode {
 
     println!();
     for (idx, d) in report.diagnostics.iter().enumerate() {
+        let src = if d.source_file.is_empty() {
+            md_name
+        } else {
+            d.source_file.as_str()
+        };
         println!(
             "{}. [{} :: {}] {} ({}:L{})",
             idx + 1,
             d.severity,
             d.pass,
             d.clip_id,
-            md_name,
+            src,
             d.md_line
         );
         println!("   {}", d.message);
@@ -1570,7 +1685,7 @@ fn main() -> ExitCode {
     if args.len() < 3 || args[1] != "check" {
         eprintln!("Usage:");
         eprintln!("  novelc check <manuscript.md> [--allow-cheats] [--dump-rs] [--summary-only]");
-        eprintln!("  novelc timeline <manuscript.md> [--reorder clip1,clip2,...] [--export-otio out.otio.json]");
+        eprintln!("  novelc timeline <manuscript.md> [--reorder clip1,clip2,...] [--from-otio in.otio.json] [--export-otio out.otio.json] [--incremental-cache cache.json]");
         eprintln!("  novelc demo");
         return ExitCode::from(2);
     }

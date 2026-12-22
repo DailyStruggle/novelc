@@ -26,25 +26,35 @@ To run the Markdown prefilter against clean and broken drafts (fantasy mechanics
 cargo run -p novelc -- demo
 ```
 
-To run the non-linear NLE segmented clip dataflow analyzer (supporting cold opens, flashbacks, `--reorder` cut reordering, and OpenTimelineIO `Timeline.1` JSON export):
+To run the non-linear NLE segmented clip dataflow analyzer (supporting single files or multi-chapter directories, cold opens, flashbacks, branching `@branch`/`@merge` DAGs, cyclic `@loop`/`@loop_back` time-loop fixed-point CFGs, `--reorder` cut reordering, OpenTimelineIO `Timeline.1` round-trip via `--export-otio` / `--from-otio`, incremental connected-component slice caching via `--incremental-cache`, and `--json` output):
 
 ```bash
-cargo run -p novelc -- timeline manuscripts/nonlinear_cold_open.md --export-otio target/cold_open.otio.json
+cargo run -p novelc -- timeline manuscripts/nonlinear_cold_open.md --export-otio target/cold_open.otio.json --incremental-cache target/cold_open.cache.json
+cargo run -p novelc -- timeline manuscripts/nonlinear_cold_open.md --from-otio target/cold_open.otio.json
 cargo run -p novelc -- timeline manuscripts/nonlinear_cold_open.md --reorder flashback_kyoto,parallel_cafe,climax_practice,cold_open
 cargo run -p novelc -- timeline manuscripts/nonlinear_broken_nle.md
+cargo run -p novelc -- timeline manuscripts/branching_cfg_clean.md
+cargo run -p novelc -- timeline manuscripts/branching_cfg_broken.md
+cargo run -p novelc -- timeline manuscripts/timeloop_cfg_clean.md
+cargo run -p novelc -- timeline manuscripts/timeloop_cfg_broken.md
+cargo run -p novelc -- timeline manuscripts/series_harry_potter
+cargo run -p novelc -- timeline manuscripts/series_lotr
 ```
 
-To run the 6-genre Project Gutenberg universal-IR benchmark (*Carmilla*, *Pride and Prejudice*, *Dracula*, *Frankenstein*, *Sherlock Holmes*, *Metamorphosis*):
+To run the 6-genre Project Gutenberg universal-IR benchmark, the 5-suite empirical scaling/saga benchmark, and the zero-directive raw-prose perturbation benchmark:
 
 ```bash
 python3 benchmarks/bench_gutenberg_corpus.py
+python3 benchmarks/bench_metrics.py
+python3 benchmarks/bench_raw_prose_honest.py
 ```
 
-To auto-annotate an untagged raw Markdown draft locally (using loopback Ollama `gemma4:26b`, or `--offline` deterministic heuristics) and run `rustc` on it:
+To auto-annotate an untagged raw Markdown draft locally (using loopback Ollama `gemma4:26b`, or `--offline` deterministic heuristics) and run `rustc` on it, or run the neuro-symbolic Pass 6 continuity discovery scanner (verbatim-quoted local Ollama extraction -> Rust calendar/arithmetic/attribute constraint solver):
 
 ```bash
 python3 adapters/extract_prose.py path/to/raw_chapter.md --check
 python3 adapters/extract_prose.py path/to/raw_chapter.md --offline --check
+python3 adapters/discover_anomalies.py path/to/novel.txt --model gemma4:31b
 ```
 
 To run the `chapter!` proc-macro and social-circle typestate examples:
@@ -77,7 +87,13 @@ cargo run -p prose-macros --bin social_circle_typestate
 | Relational / generic state machine (`StateMachine<S>`, `@fsm` / `@transition`) | Any multi-stage arc (mystery, romance, alliance, quest) | `E0277` / `E0308`: skipping or mis-ordering state transitions |
 | Unified epistemic modal lattice (`Claim<P, M>`, `@claim` / `@upgrade` / `@rely`) | `Observed`, `Told`, `Inferred`, `Unreliable`, `ReaderOnly` | `E0277`: relying on ungrounded subtext, assumption, or dramatic irony |
 | Universal focalization (`Focalizer<Close<W> \| OmniscientTag>`, `@focalize`) | Close 1st/3rd, omniscient, or epistolary (`Author -> Recipient`) | `E0277` / `E0308`: head-hopping outside allowed focalization scope |
-| Dual-timeplane NLE clip dataflow (`novelc timeline`, `@clip [t0..t1] @ loc`) | Non-linear cold opens, flashbacks, parallel cuts, OTIO export | Track collision (bilocation), fabula def-use/mortality, epistemic taint, dead setups |
+| Dual-timeplane NLE clip dataflow (`novelc timeline`, `@clip [t0..t1] @ loc`) | Non-linear cold opens, flashbacks, parallel cuts, OTIO export/import, incremental slice cache | Track collision (bilocation), fabula def-use/mortality, epistemic taint, dead setups |
+| Branching CFG meet lattice (`@branch <grp>: a \| b`, `@merge <grp>`) | Interactive fiction, parallel routes, mutually exclusive branches | Post-merge may-be-dead character, missing item, diverged FSM, ungrounded epistemic path |
+| Cyclic time-loop fixed-point (`@loop <name> [carry: ...]`, `@loop_back`) | Time-loop fiction with epistemic carry vs. physical reset | Physical contraband across reset, non-looper memory leak, never-learned secret |
+| Spatial-temporal travel bounds & capability gating (`@distance`, `@establish`, `@transit`) | Cross-continent travel bounds vs. previously established transport mechanisms | Impossible travel below `@distance` or unestablished deus-ex-machina `@transit` |
+| Concurrent-self overlap policy (`@concurrent_self <who>: forbid_colocate\|allow_colocate`) | Time-loop / clone self-overlap rules across distinct or shared locations | Same-location self-collision when `forbid_colocate` is declared |
+| Capability-gated revival & permanent destruction (`@revive`, `@destroy`) | Revival requiring established mechanism; permanent artifact consumption | Unestablished revival, duplicate destruction, or post-destruction reuse |
+| Calendar SAT, duration delta, age & trait drift (`@date_bind`, `@calendar_anchor`, `@date_delta`, `@age`, `@attr`) | Gregorian / mod-7 calendar consistency, elapsed duration math, linear aging, immutable traits | Weekday mismatch, mod-7 calendar conflict, duration contradiction, age/trait drift |
 | `#![deny(unsafe_code)]` | Causal realism vs. explicit exceptions | Denied `unsafe` block unless `--allow-cheats` is passed |
 
 ## Scope: Structural Invariants vs. Literary Craft
@@ -181,6 +197,6 @@ python3 adapters/atlas_to_rust.py --db target/greek_myth.sqlite --allow-ic-narra
 
 ## Copyright and License
 
-The `showcase/harry-potter/` crates contain original Rust code and brief structural summaries for parody and demonstration of Rust's type system. No prose from the novels is included.
+The `showcase/harry-potter/` crates and `manuscripts/series_harry_potter/` + `manuscripts/series_lotr/` multi-chapter NLE graphs contain original Rust code and brief structural directive graphs for demonstration of static continuity analysis. No prose from copyrighted novels is included.
 
 Licensed under the [MIT License](LICENSE).

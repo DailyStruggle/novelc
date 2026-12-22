@@ -32,14 +32,24 @@ jobs:
           ! cargo run -p novelc -- check manuscripts/broken_borrowck.md
           ! cargo run -p novelc -- check manuscripts/broken_pov_telepathy.md
           ! cargo run -p novelc -- check manuscripts/broken_epistemic.md
-      - name: Verify NLE segmented clip dataflow analyzer and OTIO export
+      - name: Verify NLE segmented clip dataflow analyzer, branching/time-loop CFG, OTIO round-trip, and incremental cache
         run: |
-          cargo run -p novelc -- timeline manuscripts/nonlinear_cold_open.md --export-otio target/cold_open.otio.json
+          cargo run -p novelc -- timeline manuscripts/nonlinear_cold_open.md --export-otio target/cold_open.otio.json --incremental-cache target/cold_open.cache.json
+          cargo run -p novelc -- timeline manuscripts/nonlinear_cold_open.md --from-otio target/cold_open.otio.json --incremental-cache target/cold_open.cache.json
           cargo run -p novelc -- timeline manuscripts/nonlinear_cold_open.md --reorder flashback_kyoto,parallel_cafe,climax_practice,cold_open
           ! cargo run -p novelc -- timeline manuscripts/nonlinear_broken_nle.md
+          cargo run -p novelc -- timeline manuscripts/branching_cfg_clean.md
+          ! cargo run -p novelc -- timeline manuscripts/branching_cfg_broken.md
+          cargo run -p novelc -- timeline manuscripts/timeloop_cfg_clean.md
+          ! cargo run -p novelc -- timeline manuscripts/timeloop_cfg_broken.md
+          cargo run -p novelc -- timeline manuscripts/series_harry_potter
+          cargo run -p novelc -- timeline manuscripts/series_lotr
           python3 -c 'import json, pathlib; d = json.loads(pathlib.Path("target/cold_open.otio.json").read_text()); assert d["OTIO_SCHEMA"] == "Timeline.1" and len(d["tracks"]["children"][0]["children"]) == 4'
-      - name: Run 6-genre public-domain universal IR benchmark (offline fixtures)
-        run: python3 benchmarks/bench_gutenberg_corpus.py --offline-fixtures
+      - name: Run 6-genre universal IR, empirical scaling, and raw-prose perturbation benchmarks
+        run: |
+          python3 benchmarks/bench_gutenberg_corpus.py --offline-fixtures
+          python3 benchmarks/bench_metrics.py
+          python3 benchmarks/bench_raw_prose_honest.py --min-recall 0.90
       - name: Verify untagged prose offline extractor
         run: |
           python3 -c 'import pathlib; pathlib.Path("target/raw_sample.md").write_text("Hana thought the rain would never stop.\n\"Are you okay?\" Rin asked.\n---\nRin wondered if Hana noticed.\n")'
