@@ -28,6 +28,85 @@ from typing import Any
 DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434/api/chat"
 DEFAULT_MODEL = "gemma4:31b"
 
+_OWNERSHIP_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["item_events", "mortality_events", "liveness_events", "epistemic_events"],
+    "properties": {
+        "item_events": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["kind", "actor", "to_actor", "item", "quote"],
+                "properties": {
+                    "kind": {"type": "string", "enum": ["hold", "transfer", "use", "borrow_read", "destroy"]},
+                    "actor": {"type": "string"},
+                    "to_actor": {"type": "string"},
+                    "item": {"type": "string"},
+                    "quote": {"type": "string"},
+                },
+            },
+        },
+        "mortality_events": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["kind", "who", "quote"],
+                "properties": {
+                    "kind": {"type": "string", "enum": ["die", "act"]},
+                    "who": {"type": "string"},
+                    "quote": {"type": "string"},
+                },
+            },
+        },
+        "liveness_events": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["kind", "actor", "setup", "quote"],
+                "properties": {
+                    "kind": {"type": "string", "enum": ["foreshadow", "fire", "dismiss"]},
+                    "actor": {"type": "string"},
+                    "setup": {"type": "string"},
+                    "quote": {"type": "string"},
+                },
+            },
+        },
+        "epistemic_events": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["kind", "who", "prop", "modality", "quote"],
+                "properties": {
+                    "kind": {"type": "string", "enum": ["claim", "upgrade", "rely"]},
+                    "who": {"type": "string"},
+                    "prop": {"type": "string"},
+                    "modality": {
+                        "type": "string",
+                        "enum": ["observed", "told", "inferred", "unreliable", "reader_only"],
+                    },
+                    "quote": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+_OWNERSHIP_SYSTEM_PROMPT = (
+    "You extract ONLY explicit, literal, plot-significant resource, mortality, promise/setup, and secret events from fiction.\n"
+    "Do NOT guess plot holes. Reuse exact canonical snake_case IDs from the provided SYMBOL TABLE whenever referring to an already-seen entity.\n"
+    "1. `item_events`: ONLY unique, plot-significant physical objects (a specific letter, journal, key, will, ring, weapon, photograph, portrait, vial, crucifix, box, diamond, memorandum). "
+    "Ignore mundane generic props (chairs, doors, tea, coats). "
+    "`kind='hold'` when `actor` first acquires/takes/picks up `item`; `kind='transfer'` when `actor` hands/gives/mails `item` to `to_actor`; "
+    "`kind='use'` when `actor` exclusively wields/fires/unlocks/spends `item` (must own it); `kind='borrow_read'` when `actor` merely reads/inspects an item held by someone else (shared `&Item` borrow); `kind='destroy'` when `actor` burns/smashes/destroys `item` permanently.\n"
+    "2. `mortality_events`: `kind='die'` ONLY when a specific NAMED character literally dies in this excerpt (never metaphors, unnamed people, or past historical figures; NEVER recycle a different dead character's ID from the symbol table for an unnamed 'he/she died'!). "
+    "`kind='act'` ONLY when a named character actively speaks or acts in person in this excerpt (especially if previously dead or major cast).\n"
+    "3. `liveness_events`: `kind='foreshadow'` ONLY for explicit vows, oaths, specific mysteries, or ominous setups planted to be paid off later; "
+    "`kind='fire'` when paid off/fulfilled by `actor`; `kind='dismiss'` when explicitly abandoned/resolved.\n"
+    "4. `epistemic_events`: `kind='claim'` when `who` learns/suspects a specific plot secret (`modality`: `observed`/`told` if confirmed, `inferred`/`unreliable` if guessed/unverified, `reader_only` if known only to reader); "
+    "`kind='upgrade'` when later confirmed (`observed`/`told`); `kind='rely'` ONLY when `who` takes a concrete decision/action based on `prop`.\n"
+    "CRITICAL: Every item MUST include `quote`: an exact, verbatim substring copied directly from the excerpt (>= 15 chars). Keep output concise (at most 12 highest-signal events per chunk)."
+)
+
 _FACT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "required": ["date_bindings", "calendar_anchors", "date_deltas", "ages", "attributes"],
@@ -240,6 +319,261 @@ def prefilter_text(text: str) -> tuple[str, dict[str, int]]:
     }
 
 
+_OWN_ITEM_RE = re.compile(
+    r"\b(?:letter|journal|diary|key|ring|will|testament|pistol|revolver|knife|dagger|sword|rifle|gun|"
+    r"crucifix|garlic|stake|memorandum|telegram|photograph|portrait|picture|locket|diamond|jewel|vial|poison|"
+    r"notebook|document|paper|manuscript|chest|casket|box|seal|passport|banknote|cheque|check|bill|packet|envelope)\b",
+    re.I,
+)
+_OWN_ACTION_RE = re.compile(
+    r"\b(?:gave|handed|sent|mailed|delivered|took|seized|stole|pocketed|drew|unlocked|opened|burned|destroyed|smashed|broke|"
+    r"hid|buried|locked|read|wrote|signed|found|dropped|lost|returned|kept|carried|wore|fired|shot|stabbed)\b",
+    re.I,
+)
+_OWN_MORTALITY_RE = re.compile(
+    r"\b(?:died|dead|death|killed|murdered|slain|corpse|funeral|buried|grave|coffin|perished|expired|suicide|hanged|beheaded|staked)\b",
+    re.I,
+)
+_OWN_SETUP_RE = re.compile(
+    r"\b(?:swear|swore|vow|vowed|oath|promise|promised|secret|mystery|prophecy|curse|warning|revenge|vengeance|confess|confessed|discovered|suspected)\b",
+    re.I,
+)
+
+
+def _is_ownership_signal_para(p: str) -> bool:
+    if _OWN_MORTALITY_RE.search(p):
+        return True
+    if _OWN_ITEM_RE.search(p) and _OWN_ACTION_RE.search(p):
+        return True
+    if _OWN_SETUP_RE.search(p):
+        return True
+    return False
+
+
+def prefilter_ownership_text(text: str) -> tuple[str, dict[str, int]]:
+    """Stage 1 prefilter for ownership, mortality, promise/setup liveness, and secret flows."""
+    lines = text.splitlines()
+    paras: list[tuple[int, str]] = []
+    buf: list[str] = []
+    st = 1
+    for i, ln in enumerate(lines, 1):
+        if not ln.strip():
+            if buf:
+                paras.append((st, re.sub(r"\s+", " ", " ".join(buf)).strip()))
+                buf = []
+            continue
+        if not buf:
+            st = i
+        buf.append(ln.strip())
+    if buf:
+        paras.append((st, re.sub(r"\s+", " ", " ".join(buf)).strip()))
+
+    out: list[str] = []
+    cur_head = ""
+    emitted_head = ""
+    kept_paras = 0
+    for st_ln, p in paras:
+        if _PRE_HEAD_RE.match(p) and len(p) < 120:
+            cur_head = p
+            continue
+        if _is_ownership_signal_para(p):
+            if cur_head and cur_head != emitted_head:
+                out.append(f"\n=== {cur_head} ===")
+                emitted_head = cur_head
+            if len(p.split()) > 160:
+                sents = re.split(r"(?<=[.!?])\s+", p)
+                keep: set[int] = set()
+                for si, s in enumerate(sents):
+                    if _is_ownership_signal_para(s):
+                        keep.update({max(0, si - 1), si, min(len(sents) - 1, si + 1)})
+                snippet = " ".join(sents[si] for si in sorted(keep)) if keep else p[:1000]
+            else:
+                snippet = p
+            out.append(f"[L{st_ln}] {snippet}")
+            kept_paras += 1
+
+    filtered = "\n\n".join(out) + "\n"
+    return filtered, {
+        "total_words": len(text.split()),
+        "kept_words": len(filtered.split()),
+        "total_paras": len(paras),
+        "kept_paras": kept_paras,
+    }
+
+
+def extract_ownership_ollama(
+    chunk: str,
+    symbol_table: dict[str, list[str]],
+    *,
+    endpoint: str = DEFAULT_OLLAMA_ENDPOINT,
+    model: str = DEFAULT_MODEL,
+    timeout: float = 180.0,
+) -> dict[str, Any]:
+    safe_ep = _assert_loopback(endpoint)
+    sym_summary = (
+        f"CURRENT SYMBOL TABLE (reuse these exact snake_case IDs when referring to existing entities):\n"
+        f"- characters: {', '.join(symbol_table['characters'][-40:]) or '(none yet)'}\n"
+        f"- dead_characters: {', '.join(symbol_table['dead'][-20:]) or '(none yet)'}\n"
+        f"- items: {', '.join(symbol_table['items'][-40:]) or '(none yet)'}\n"
+        f"- setups: {', '.join(symbol_table['setups'][-30:]) or '(none yet)'}\n"
+        f"- secrets: {', '.join(symbol_table['secrets'][-30:]) or '(none yet)'}\n\n"
+    )
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": _OWNERSHIP_SYSTEM_PROMPT},
+            {"role": "user", "content": f"{sym_summary}Extract verbatim-quoted events from this excerpt:\n\n{chunk}"},
+        ],
+        "stream": False,
+        "think": False,
+        "format": _OWNERSHIP_SCHEMA,
+        "options": {"temperature": 0.0, "num_ctx": 16384},
+    }
+    req = urllib.request.Request(
+        safe_ep,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    content = str((raw.get("message") or {}).get("content") or "{}").strip()
+    return json.loads(content)
+
+
+def build_verified_ownership_markdown(
+    chunks: list[tuple[int, str]],
+    chunk_events: list[dict[str, Any]],
+) -> tuple[str, dict[str, int]]:
+    out: list[str] = ["# Neuro-Symbolic Verified Ownership, Mortality, Liveness & Epistemic Stream\n"]
+    stats = {"accepted": 0, "rejected_ungrounded": 0}
+    valid_mod = {"observed", "told", "inferred", "unreliable", "reader_only"}
+    all_actors: list[str] = []
+    seen_actors: set[str] = set()
+
+    def _reg_actor(a: str) -> None:
+        if a and a not in seen_actors:
+            seen_actors.add(a)
+            all_actors.append(a)
+
+    clip_blocks: list[str] = []
+    for idx, ((start_ln, chunk), evs) in enumerate(zip(chunks, chunk_events), 1):
+        t0 = idx * 20
+        clip_lines: list[str] = [f"<!-- @clip chunk_{idx:03d} [{t0}..{t0 + 10}] @ Chunk_{idx} -->"]
+        has_ops = False
+
+        for it in evs.get("item_events") or []:
+            kind = str(it.get("kind") or "").strip().lower()
+            actor = _slug(str(it.get("actor") or ""))
+            to_actor = _slug(str(it.get("to_actor") or ""))
+            item = _slug(str(it.get("item") or ""))
+            q = str(it.get("quote") or "").strip()
+            if not actor or not item:
+                continue
+            if not _quote_grounded(q, chunk):
+                stats["rejected_ungrounded"] += 1
+                continue
+            _reg_actor(actor)
+            if kind == "hold":
+                clip_lines.append(f"<!-- @hold {actor}: {item} -->")
+            elif kind == "transfer" and to_actor and to_actor != actor:
+                _reg_actor(to_actor)
+                clip_lines.append(f"<!-- @transfer {item}: {actor} -> {to_actor} -->")
+            elif kind == "use":
+                clip_lines.append(f"<!-- @use {actor}: {item} -->")
+            elif kind == "borrow_read":
+                clip_lines.append(f"<!-- @borrow_read {actor}: {item} -->")
+            elif kind == "destroy":
+                clip_lines.append(f"<!-- @destroy {actor}: {item} -->")
+            else:
+                continue
+            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            stats["accepted"] += 1
+            has_ops = True
+
+        for mv in evs.get("mortality_events") or []:
+            kind = str(mv.get("kind") or "").strip().lower()
+            who = _slug(str(mv.get("who") or ""))
+            q = str(mv.get("quote") or "").strip()
+            if not who:
+                continue
+            if not _quote_grounded(q, chunk):
+                stats["rejected_ungrounded"] += 1
+                continue
+            _reg_actor(who)
+            if kind == "die":
+                # Guard against LLM recycling an unrelated character's ID for an unnamed pronoun death
+                tokens = [t for t in who.split("_") if len(t) >= 3]
+                q_low = _norm_ws(q)
+                if tokens and not any(t in q_low for t in tokens):
+                    stats["rejected_ungrounded"] += 1
+                    continue
+                clip_lines.append(f"<!-- @die {who} -->")
+            elif kind == "act":
+                clip_lines.append(f"<!-- @present {who} -->")
+            else:
+                continue
+            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            stats["accepted"] += 1
+            has_ops = True
+
+        for lv in evs.get("liveness_events") or []:
+            kind = str(lv.get("kind") or "").strip().lower()
+            actor = _slug(str(lv.get("actor") or ""))
+            setup = _slug(str(lv.get("setup") or ""))
+            q = str(lv.get("quote") or "").strip()
+            if not setup:
+                continue
+            if not _quote_grounded(q, chunk):
+                stats["rejected_ungrounded"] += 1
+                continue
+            if kind == "foreshadow":
+                clip_lines.append(f"<!-- @foreshadow {setup} -->")
+            elif kind == "fire" and actor:
+                _reg_actor(actor)
+                clip_lines.append(f"<!-- @fire {actor} -> {setup} -->")
+            elif kind == "dismiss":
+                clip_lines.append(f"<!-- @dismiss {setup} -->")
+            else:
+                continue
+            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            stats["accepted"] += 1
+            has_ops = True
+
+        for ep in evs.get("epistemic_events") or []:
+            kind = str(ep.get("kind") or "").strip().lower()
+            who = _slug(str(ep.get("who") or ""))
+            prop = _slug(str(ep.get("prop") or ""))
+            mod = str(ep.get("modality") or "observed").strip().lower()
+            q = str(ep.get("quote") or "").strip()
+            if not who or not prop or mod not in valid_mod:
+                continue
+            if not _quote_grounded(q, chunk):
+                stats["rejected_ungrounded"] += 1
+                continue
+            _reg_actor(who)
+            if kind == "claim":
+                clip_lines.append(f"<!-- @claim {who}: {prop} [{mod}] -->")
+            elif kind == "upgrade":
+                clip_lines.append(f"<!-- @upgrade {who}: {prop} [{mod}] -->")
+            elif kind == "rely":
+                clip_lines.append(f"<!-- @rely {who}: {prop} -->")
+            else:
+                continue
+            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            stats["accepted"] += 1
+            has_ops = True
+
+        if has_ops:
+            clip_lines.append("<!-- @scene_break -->\n")
+            clip_blocks.append("\n".join(clip_lines))
+
+    if all_actors:
+        out.append(f"<!-- @cast {', '.join(all_actors)} -->\n")
+    out.extend(clip_blocks)
+    return "\n".join(out) + "\n", stats
+
+
 def chunk_text(text: str, *, max_words: int = 2400) -> list[tuple[int, str]]:
     """Split text into paragraph-aligned chunks `(start_line, chunk_str)`."""
     lines = text.splitlines()
@@ -406,6 +740,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("input", help="Path to raw .txt or .md novel/story.")
     ap.add_argument("--start-marker", default="", help="Optional substring to begin scanning from.")
     ap.add_argument("--end-marker", default="", help="Optional substring to stop scanning at.")
+    ap.add_argument("--mode", choices=["calendar", "ownership"], default="calendar", help="Discovery mode: `calendar` (Pass 6 dates/ages/traits) or `ownership` (Passes 1-5 borrow-checker use-after-move, use-after-free, unused setups, epistemic taint).")
+    ap.add_argument("--rustc", action="store_true", help="Also compile the verified stream through `novelc check` (`rustc --emit=metadata`) for E0382 / unused-variable proofs.")
     ap.add_argument("--max-words", type=int, default=2400, help="Words per extraction window.")
     ap.add_argument("--max-chunks", type=int, default=0, help="Optional cap on chunks processed (0 = all).")
     ap.add_argument("--prefilter", action="store_true", help="Stage 1 deterministic prefilter (compress 500k-word epics 10-30x before LLM extraction).")
@@ -426,15 +762,17 @@ def main(argv: list[str] | None = None) -> int:
             text = text[:ei]
 
     if ns.prefilter:
-        # Strip Project Gutenberg boilerplate if present
         g_s = text.find("*** START OF")
         g_e = text.find("*** END OF")
         if g_s >= 0 and g_e > g_s:
             text = text[g_s:g_e]
-        text, pstats = prefilter_text(text)
+        if ns.mode == "ownership":
+            text, pstats = prefilter_ownership_text(text)
+        else:
+            text, pstats = prefilter_text(text)
         ratio = pstats["total_words"] / max(1, pstats["kept_words"])
         print(
-            f"Stage 1 prefilter: {pstats['total_words']:,}w -> {pstats['kept_words']:,}w "
+            f"Stage 1 prefilter ({ns.mode}): {pstats['total_words']:,}w -> {pstats['kept_words']:,}w "
             f"({pstats['kept_paras']}/{pstats['total_paras']} paras, {ratio:.1f}x compression)"
         )
 
@@ -442,18 +780,49 @@ def main(argv: list[str] | None = None) -> int:
     if ns.max_chunks > 0:
         chunks = chunks[: ns.max_chunks]
 
-    print(f"Scanning {in_path.name}: {len(text.split()):,} words across {len(chunks)} chunk(s) using {ns.model}...")
+    print(f"Scanning {in_path.name} [mode={ns.mode}]: {len(text.split()):,} words across {len(chunks)} chunk(s) using {ns.model}...")
     all_facts: list[dict[str, Any]] = []
     t0 = time.perf_counter()
-    for i, (_ln, ch) in enumerate(chunks, 1):
-        tc0 = time.perf_counter()
-        facts = extract_facts_ollama(ch, endpoint=ns.endpoint, model=ns.model)
-        all_facts.append(facts)
-        n_raw = sum(len(facts.get(k) or []) for k in ("date_bindings", "calendar_anchors", "date_deltas", "ages", "attributes"))
-        print(f"  chunk {i}/{len(chunks)}: {n_raw} candidate fact(s) in {time.perf_counter() - tc0:.1f}s")
 
-    md, stats = build_verified_directive_markdown(chunks, all_facts, scope_today_per_chunk=ns.prefilter)
-    out_path = pathlib.Path(ns.out).expanduser().resolve() if ns.out else in_path.with_suffix(".discovered.novelc.md")
+    if ns.mode == "ownership":
+        sym: dict[str, list[str]] = {"characters": [], "dead": [], "items": [], "setups": [], "secrets": []}
+        def _add_sym(bucket: str, val: str) -> None:
+            v = _slug(val)
+            if v and v not in sym[bucket]:
+                sym[bucket].append(v)
+
+        for i, (_ln, ch) in enumerate(chunks, 1):
+            tc0 = time.perf_counter()
+            evs = extract_ownership_ollama(ch, sym, endpoint=ns.endpoint, model=ns.model)
+            all_facts.append(evs)
+            for it in evs.get("item_events") or []:
+                _add_sym("characters", str(it.get("actor") or ""))
+                _add_sym("characters", str(it.get("to_actor") or ""))
+                _add_sym("items", str(it.get("item") or ""))
+            for mv in evs.get("mortality_events") or []:
+                w = str(mv.get("who") or "")
+                _add_sym("characters", w)
+                if str(mv.get("kind") or "").lower() == "die":
+                    _add_sym("dead", w)
+            for lv in evs.get("liveness_events") or []:
+                _add_sym("characters", str(lv.get("actor") or ""))
+                _add_sym("setups", str(lv.get("setup") or ""))
+            for ep in evs.get("epistemic_events") or []:
+                _add_sym("characters", str(ep.get("who") or ""))
+                _add_sym("secrets", str(ep.get("prop") or ""))
+            n_raw = sum(len(evs.get(k) or []) for k in ("item_events", "mortality_events", "liveness_events", "epistemic_events"))
+            print(f"  chunk {i}/{len(chunks)}: {n_raw} candidate event(s) in {time.perf_counter() - tc0:.1f}s [syms: {len(sym['characters'])}c/{len(sym['items'])}i/{len(sym['setups'])}s]")
+        md, stats = build_verified_ownership_markdown(chunks, all_facts)
+    else:
+        for i, (_ln, ch) in enumerate(chunks, 1):
+            tc0 = time.perf_counter()
+            facts = extract_facts_ollama(ch, endpoint=ns.endpoint, model=ns.model)
+            all_facts.append(facts)
+            n_raw = sum(len(facts.get(k) or []) for k in ("date_bindings", "calendar_anchors", "date_deltas", "ages", "attributes"))
+            print(f"  chunk {i}/{len(chunks)}: {n_raw} candidate fact(s) in {time.perf_counter() - tc0:.1f}s")
+        md, stats = build_verified_directive_markdown(chunks, all_facts, scope_today_per_chunk=ns.prefilter)
+
+    out_path = pathlib.Path(ns.out).expanduser().resolve() if ns.out else in_path.with_suffix(f".{ns.mode}.novelc.md")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(md, encoding="utf-8")
     print(
@@ -467,6 +836,9 @@ def main(argv: list[str] | None = None) -> int:
         subprocess.run(["cargo", "build", "--release", "-p", "novelc", "-q"], cwd=str(repo_root), check=True)
 
     proc = subprocess.run([str(novelc_bin), "timeline", str(out_path)], cwd=str(repo_root), check=False)
+    if ns.rustc:
+        print("\n--- RUSTC (`novelc check`) BORROW-CHECKER PASS ---")
+        subprocess.run([str(novelc_bin), "check", str(out_path), "--summary-only"], cwd=str(repo_root), check=False)
     return proc.returncode
 
 

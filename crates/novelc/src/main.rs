@@ -1209,6 +1209,51 @@ fn lower_markdown(
                     }
                 }
             }
+            "present" => {
+                for who in arg.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let w = slug(who);
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!("{indent}let _ = &{w};"),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "destroy" => {
+                if let Some((who, item)) = arg.split_once(':') {
+                    let w = slug(who);
+                    let it = slug(item);
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!("{indent}core::mem::drop({it}_held_by_{w});"),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "borrow_read" => {
+                if let Some((reader, _item)) = arg.split_once(':') {
+                    let r = slug(reader);
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!("{indent}let _ = &{r};"),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "clip" | "location" | "distance" | "establish" | "transit" | "concurrent_self"
+            | "revive" | "branch" | "merge" | "loop" | "loop_back" | "calendar_anchor"
+            | "date_bind" | "date_delta" | "age" | "attr" | "mutate_attr" => {
+                // Analyzed by `novelc timeline` (NLE/CFG/Pass-6 solver); no-op in linear `novelc check`
+            }
             _ => {
                 emit_line(
                     &mut code,

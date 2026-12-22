@@ -84,6 +84,7 @@ pub enum ClipOp {
     Hold { owner: String, item: String },
     Transfer { item: String, from: String, to: String },
     UseItem { owner: String, item: String },
+    BorrowRead { reader: String, item: String },
     Die { who: String },
     Speak { from: String, to: String },
     Foreshadow { gun: String },
@@ -481,6 +482,16 @@ fn parse_segmented_timeline_with_source(
                     push_op(ClipOp::Present(o.clone()));
                     push_op(ClipOp::UseItem {
                         owner: o,
+                        item: slug(item),
+                    });
+                }
+            }
+            "borrow_read" => {
+                if let Some((reader, item)) = arg.split_once(':') {
+                    let r = slug(reader);
+                    push_op(ClipOp::Present(r.clone()));
+                    push_op(ClipOp::BorrowRead {
+                        reader: r,
                         item: slug(item),
                     });
                 }
@@ -1593,6 +1604,35 @@ fn eval_clip(
                             }
                         }
                     }
+                }
+            }
+            ClipOp::BorrowRead { reader, item } => {
+                if let Some((dt, dclip, dline)) = state.destroyed_items.get(item) {
+                    diags.push(NleDiagnostic {
+                        pass: Cow::Borrowed("FABULA ARTIFACT DESTRUCTION VIOLATION"),
+                        severity: Cow::Borrowed("ERROR"),
+                        clip_id: c.clip_id.clone(),
+                        source_file: c.source_file.clone(),
+                        md_line: lop.md_line,
+                        message: format!(
+                            "`{reader}` cannot borrow/read `{item}` at story_time={}: artifact was destroyed at story_time={dt}",
+                            c.story_start
+                        ),
+                        detail: format!("Destroyed in clip `{dclip}` (L{dline})"),
+                    });
+                } else if !state.item_owner.contains_key(item) {
+                    diags.push(NleDiagnostic {
+                        pass: Cow::Borrowed("FABULA DEF-USE / OWNERSHIP VIOLATION"),
+                        severity: Cow::Borrowed("ERROR"),
+                        clip_id: c.clip_id.clone(),
+                        source_file: c.source_file.clone(),
+                        md_line: lop.md_line,
+                        message: format!(
+                            "`{reader}` borrows/reads `{item}` at story_time={} with no prior dominating `@hold`",
+                            c.story_start
+                        ),
+                        detail: format!("Prose: \"{}\"", lop.prose),
+                    });
                 }
             }
             ClipOp::FsmInit { arc, state: st } => {
@@ -3155,6 +3195,10 @@ pub fn clip_touched_tracks(c: &Clip) -> Vec<String> {
                 tracks.push(format!("char:{owner}"));
                 tracks.push(format!("item:{item}"));
             }
+            ClipOp::BorrowRead { reader, item } => {
+                tracks.push(format!("char:{reader}"));
+                tracks.push(format!("item:{item}"));
+            }
             ClipOp::Transfer { item, from, to } => {
                 tracks.push(format!("char:{from}"));
                 tracks.push(format!("char:{to}"));
@@ -4015,5 +4059,24 @@ mod tests {
 "#;
         let rep_n = analyze_timeline(parse_segmented_timeline(md_clean_nuance));
         assert_eq!(rep_n.error_count, 0, "{:?}", rep_n.diagnostics);
+    }
+
+    #[test]
+    fn shared_borrow_read_allows_non_owner_read_and_catches_use_after_destroy() {
+        let md_ok = r#"
+<!-- @clip c1 [10..20] @ Study -->
+<!-- @hold Holmes: pink_notepaper -->
+<!-- @borrow_read Watson: pink_notepaper -->
+<!-- @scene_break -->
+"#;
+        assert_eq!(analyze_timeline(parse_segmented_timeline(md_ok)).error_count, 0);
+
+        let md_uaf = format!(
+            "{md_ok}\n<!-- @clip c2 [30..40] @ Hearth -->\n<!-- @destroy Holmes: pink_notepaper -->\n<!-- @borrow_read Watson: pink_notepaper -->\n<!-- @scene_break -->\n"
+        );
+        let rep = analyze_timeline(parse_segmented_timeline(&md_uaf));
+        let passes: Vec<&str> = rep.diagnostics.iter().map(|d| d.pass.as_ref()).collect();
+        assert!(passes.contains(&"FABULA ARTIFACT DESTRUCTION VIOLATION"), "{passes:?}");
+        assert_eq!(rep.error_count, 1);
     }
 }
