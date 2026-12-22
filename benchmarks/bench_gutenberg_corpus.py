@@ -181,7 +181,7 @@ CORPUS: tuple[WorkSpec, ...] = (
         fallback_excerpt=(
             "To Sherlock Holmes she is always the woman. I have seldom heard him mention her under any other name.\n"
             "\"You see, but you do not observe,\" Holmes said.\n"
-            "Watson wondered how Holmes deduced the visitor from Bohemia.\n"
+            "I wondered how Holmes deduced the visitor from Bohemia.\n"
         ),
         clean_header=(
             "<!-- @cast Watson, Holmes -->\n"
