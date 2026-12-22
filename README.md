@@ -12,16 +12,37 @@ To run the seven-crate Harry Potter chronicle:
 cargo run -p book7_deathly_hallows
 ```
 
-To print the raw `rustc` diagnostics for all eight `compile_fail` plot-hole doctests (`E0382`, `E0505`, `E0499`, `E0308`, `E0080`, `E0603`, `E0599`):
+To print the raw `rustc` diagnostics for all sixteen `compile_fail` plot-hole and universal-IR doctests (`E0382`, `E0505`, `E0499`, `E0308`, `E0080`, `E0603`, `E0599`, `E0425`, `E0277`):
 
 ```bash
 cargo test --workspace --doc -- --show-output
 ```
 
-To run the Markdown prefilter against one valid draft and three drafts with planted errors:
+To run the Markdown prefilter against clean and broken drafts (fantasy mechanics, public-domain *Carmilla*, and dual-POV slow-burn drafts):
 
 ```bash
 cargo run -p novelc -- demo
+```
+
+To run the non-linear NLE segmented clip dataflow analyzer (supporting cold opens, flashbacks, `--reorder` cut reordering, and OpenTimelineIO `Timeline.1` JSON export):
+
+```bash
+cargo run -p novelc -- timeline manuscripts/nonlinear_cold_open.md --export-otio target/cold_open.otio.json
+cargo run -p novelc -- timeline manuscripts/nonlinear_cold_open.md --reorder flashback_kyoto,parallel_cafe,climax_practice,cold_open
+cargo run -p novelc -- timeline manuscripts/nonlinear_broken_nle.md
+```
+
+To run the 6-genre Project Gutenberg universal-IR benchmark (*Carmilla*, *Pride and Prejudice*, *Dracula*, *Frankenstein*, *Sherlock Holmes*, *Metamorphosis*):
+
+```bash
+python3 benchmarks/bench_gutenberg_corpus.py
+```
+
+To auto-annotate an untagged raw Markdown draft locally (using loopback Ollama `gemma4:26b`, or `--offline` deterministic heuristics) and run `rustc` on it:
+
+```bash
+python3 adapters/extract_prose.py path/to/raw_chapter.md --check
+python3 adapters/extract_prose.py path/to/raw_chapter.md --offline --check
 ```
 
 To run the `chapter!` proc-macro and social-circle typestate examples:
@@ -46,7 +67,20 @@ cargo run -p prose-macros --bin social_circle_typestate
 | `std::thread::scope` and `!Sync` `LocalWhisper` | Concurrent POV timelines | `E0277`: sharing a local whisper across threads without an `mpsc` channel |
 | Module visibility (`pub` vs. private) | Series spoiler and private-DM boundaries | `E0603`: importing a private symbol from an earlier book or DM module |
 | `const` evaluation (`assert!`) | Age Line, lipogram, word-count, and cast-size limits | `E0080`: failed compile-time assertion |
+| Type-level POV witness (`PovFocus<'scene, Who>`) | Strict close-third / dual-POV camera focus | `E0308`: head-hopping into another character's thoughts mid-scene |
+| Reader vs. character scope (`ReaderKnows<S>` vs. `Knowledge<S>`) | Dramatic irony and unspoken interiority | `E0425`: reacting to another character's unspoken private thought |
+| Wrapper separation (`Subtext<S, I>` -> `Inferred<I>` vs. `Explicit<I>`) | Implication vs. spoken commitment | `E0308`: treating unspoken subtext as an explicit spoken promise |
+| Quarantine type (`Unreliable<C>` vs. `Canonical<C>`) | Unreliable narrator assumptions | `E0308`: relying on an uncorroborated narrator claim as objective canon |
+| Linear ambiguity (`#[must_use] Ambiguous<A, B>`) | Intentional literary ambiguity | Unused warning or `E0382` on contradicting a prior resolution |
+| Relational / generic state machine (`StateMachine<S>`, `@fsm` / `@transition`) | Any multi-stage arc (mystery, romance, alliance, quest) | `E0277` / `E0308`: skipping or mis-ordering state transitions |
+| Unified epistemic modal lattice (`Claim<P, M>`, `@claim` / `@upgrade` / `@rely`) | `Observed`, `Told`, `Inferred`, `Unreliable`, `ReaderOnly` | `E0277`: relying on ungrounded subtext, assumption, or dramatic irony |
+| Universal focalization (`Focalizer<Close<W> \| OmniscientTag>`, `@focalize`) | Close 1st/3rd, omniscient, or epistolary (`Author -> Recipient`) | `E0277` / `E0308`: head-hopping outside allowed focalization scope |
+| Dual-timeplane NLE clip dataflow (`novelc timeline`, `@clip [t0..t1] @ loc`) | Non-linear cold opens, flashbacks, parallel cuts, OTIO export | Track collision (bilocation), fabula def-use/mortality, epistemic taint, dead setups |
 | `#![deny(unsafe_code)]` | Causal realism vs. explicit exceptions | Denied `unsafe` block unless `--allow-cheats` is passed |
+
+## Scope: Structural Invariants vs. Literary Craft
+
+`rustc` verifies explicit structural invariants declared in code or `<!-- @... -->` directives (POV boundaries, knowledge leaks, ownership, timelines, subtext-vs-explicit distinctions, unreliable-narrator quarantine, and payoff tracking). Prose cadence, voice, thematic resonance, and unannotated nuance remain with human editors; unannotated prose produces a `0 @directives` notice rather than a false clean pass unless run through `adapters/extract_prose.py` or tagged explicitly.
 
 ## Seven-Book Harry Potter Workspace
 
@@ -105,20 +139,29 @@ error[E0308]: mismatched types
 `novelc` reads standard Markdown files containing HTML comment directives (`<!-- @... -->`):
 
 ```markdown
-<!-- @cast Harry, Ron, Dumbledore -->
-<!-- @foreshadow Sword of Gryffindor -->
-<!-- @hold Dumbledore: Elder Wand -->
-<!-- @transfer Elder Wand: Dumbledore -> Draco -->
-<!-- @die Dumbledore -->
+<!-- @cast Hana, Rin -->
+<!-- @arc_start Hana & Rin: Unspoken -->
+<!-- @scene_pov Hana -->
+<!-- @unreliable Hana: rin_wants_distance -->
+<!-- @imply Rin -> Hana: im_fine => still_hurt_about_kyoto -->
+<!-- @ambiguous train_goodbye: hesitation | relief -->
+<!-- @scene_break -->
+<!-- @scene_pov Rin -->
+<!-- @private_thought Rin: feelings_for_hana -->
+<!-- @dramatic_irony Hana: feelings_for_hana -->
 ```
 
 To check a manuscript in strict mode (`#![deny(unsafe_code)]`), audit `@cheat` directives with `--allow-cheats`, or inspect the generated Rust with `--dump-rs`:
 
 ```bash
 cargo run -p novelc -- check manuscripts/clean_draft.md
-cargo run -p novelc -- check manuscripts/broken_borrowck.md
+cargo run -p novelc -- check manuscripts/carmilla_ch5_pg10007.md
+cargo run -p novelc -- check manuscripts/slowburn_yuri_clean.md
+cargo run -p novelc -- check manuscripts/slowburn_yuri_broken.md
 cargo run -p novelc -- check manuscripts/broken_borrowck.md --allow-cheats --dump-rs
 ```
+
+`manuscripts/carmilla_ch5_pg10007.md` contains verbatim public-domain prose from Chapter V of J. Sheridan Le Fanu's *Carmilla* (1872, Project Gutenberg eBook #10007), demonstrating `@scene_pov`, `@imply`, `@unreliable`, `@private_thought`, `@dramatic_irony`, `@ambiguous`, and `@transfer` on classic gothic sapphic fiction.
 
 ## External Claim-Graph Adapter
 

@@ -21,13 +21,29 @@ jobs:
         run: cargo run -p book7_deathly_hallows
       - name: Run all unit tests and compile_fail plot-hole proofs
         run: cargo test --workspace
-      - name: Verify clean Markdown manuscript passes novelc
-        run: cargo run -p novelc -- check manuscripts/clean_draft.md
+      - name: Verify clean Markdown manuscripts pass novelc
+        run: |
+          cargo run -p novelc -- check manuscripts/clean_draft.md
+          cargo run -p novelc -- check manuscripts/carmilla_ch5_pg10007.md
+          cargo run -p novelc -- check manuscripts/slowburn_yuri_clean.md
       - name: Verify broken Markdown manuscripts are rejected by novelc
         run: |
+          ! cargo run -p novelc -- check manuscripts/slowburn_yuri_broken.md
           ! cargo run -p novelc -- check manuscripts/broken_borrowck.md
           ! cargo run -p novelc -- check manuscripts/broken_pov_telepathy.md
           ! cargo run -p novelc -- check manuscripts/broken_epistemic.md
+      - name: Verify NLE segmented clip dataflow analyzer and OTIO export
+        run: |
+          cargo run -p novelc -- timeline manuscripts/nonlinear_cold_open.md --export-otio target/cold_open.otio.json
+          cargo run -p novelc -- timeline manuscripts/nonlinear_cold_open.md --reorder flashback_kyoto,parallel_cafe,climax_practice,cold_open
+          ! cargo run -p novelc -- timeline manuscripts/nonlinear_broken_nle.md
+          python3 -c 'import json, pathlib; d = json.loads(pathlib.Path("target/cold_open.otio.json").read_text()); assert d["OTIO_SCHEMA"] == "Timeline.1" and len(d["tracks"]["children"][0]["children"]) == 4'
+      - name: Run 6-genre public-domain universal IR benchmark (offline fixtures)
+        run: python3 benchmarks/bench_gutenberg_corpus.py --offline-fixtures
+      - name: Verify untagged prose offline extractor
+        run: |
+          python3 -c 'import pathlib; pathlib.Path("target/raw_sample.md").write_text("Hana thought the rain would never stop.\n\"Are you okay?\" Rin asked.\n---\nRin wondered if Hana noticed.\n")'
+          python3 adapters/extract_prose.py target/raw_sample.md --offline --out target/raw_sample.novelc.md --check
       - name: Verify public-domain Greek Mythology corpus-atlas adapter
         run: |
           python3 adapters/greek_myth_sample.py --out target/greek_myth.sqlite

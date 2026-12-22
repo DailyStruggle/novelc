@@ -1,3 +1,5 @@
+mod nle;
+
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -123,7 +125,7 @@ fn emit_line(
 fn lower_markdown(
     md: &str,
     allow_cheats: bool,
-) -> (String, HashMap<usize, SourceLine>, Vec<CheatRecord>) {
+) -> (String, HashMap<usize, SourceLine>, Vec<CheatRecord>, usize) {
     let lines: Vec<&str> = md.lines().collect();
     let mut code: Vec<String> = Vec::new();
     let mut line_map: HashMap<usize, SourceLine> = HashMap::new();
@@ -139,10 +141,20 @@ fn lower_markdown(
     code.push("#![allow(unused_mut)]".into());
     code.push("extern crate story_core;".into());
     code.push("fn main() {".into());
+    code.push("    let mut __pov_camera = story_core::PovCamera::new();".into());
+    code.push("    let _ = &mut __pov_camera;".into());
 
     let mut in_pov_scope = false;
     let mut in_pov_thread = false;
+    let mut in_scene_pov = false;
+    let mut use_universal_focalizer = false;
     let mut const_idx: usize = 0;
+    let mut directive_count: usize = 0;
+    let mut active_arcs: Vec<String> = Vec::new();
+    let mut declared_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut reader_thoughts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut current_story_time: i64 = 0;
+    let mut event_times: HashMap<String, i64> = HashMap::new();
 
     for (idx, raw) in lines.iter().enumerate() {
         let trimmed = raw.trim();
@@ -158,6 +170,7 @@ fn lower_markdown(
         let Some(directive) = body.strip_prefix('@') else {
             continue;
         };
+        directive_count += 1;
 
         let prose = nearest_prose(&lines, idx);
         let indent = if in_pov_thread {
@@ -180,7 +193,9 @@ fn lower_markdown(
                     emit_line(
                         &mut code,
                         &mut line_map,
-                        format!("{indent}let mut {var} = story_core::Character::alive();"),
+                        format!(
+                            "{indent}#[allow(non_camel_case_types, dead_code)] struct CharTag_{var}; let mut {var} = story_core::Character::alive();"
+                        ),
                         md_line,
                         &prose,
                         directive,
@@ -659,6 +674,541 @@ fn lower_markdown(
                     directive,
                 );
             }
+            "scene_pov" => {
+                if in_scene_pov {
+                    code.push(format!("{indent}core::mem::drop(__active_pov);"));
+                }
+                let who = slug(arg);
+                emit_line(
+                    &mut code,
+                    &mut line_map,
+                    format!("{indent}let __active_pov = __pov_camera.focus::<CharTag_{who}>(&{who}); let _ = &__active_pov;"),
+                    md_line,
+                    &prose,
+                    directive,
+                );
+                in_scene_pov = true;
+                use_universal_focalizer = false;
+            }
+            "focalize" => {
+                if in_scene_pov {
+                    code.push(format!("{indent}core::mem::drop(__active_pov);"));
+                }
+                let low = arg.to_ascii_lowercase();
+                if low == "omniscient" {
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!("{indent}let __active_pov = story_core::universal::Focalizer::<story_core::universal::OmniscientTag>::omniscient(); let _ = &__active_pov;"),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                    in_scene_pov = true;
+                    use_universal_focalizer = true;
+                } else if let Some((mode, rest)) = arg.split_once(':') {
+                    let m = mode.trim().to_ascii_lowercase();
+                    if m == "epistolary" {
+                        if let Some((auth, recip)) = rest.split_once("->") {
+                            let a = slug(auth);
+                            let r = slug(recip);
+                            emit_line(
+                                &mut code,
+                                &mut line_map,
+                                format!("{indent}let __active_pov = story_core::universal::Focalizer::<story_core::universal::Close<CharTag_{a}>>::epistolary(&{a}, &{r}); let _ = &__active_pov;"),
+                                md_line,
+                                &prose,
+                                directive,
+                            );
+                            in_scene_pov = true;
+                            use_universal_focalizer = true;
+                        }
+                    } else {
+                        let w = slug(rest);
+                        emit_line(
+                            &mut code,
+                            &mut line_map,
+                            format!("{indent}let __active_pov = story_core::universal::Focalizer::<story_core::universal::Close<CharTag_{w}>>::close(&{w}); let _ = &__active_pov;"),
+                            md_line,
+                            &prose,
+                            directive,
+                        );
+                        in_scene_pov = true;
+                        use_universal_focalizer = true;
+                    }
+                }
+            }
+            "scene_break" => {
+                if in_scene_pov {
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!("{indent}core::mem::drop(__active_pov);"),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                    in_scene_pov = false;
+                    use_universal_focalizer = false;
+                }
+            }
+            "interiority" => {
+                if let Some((who, thought)) = arg.split_once(':') {
+                    let w = slug(who);
+                    let th = escape_rust_str(thought.trim());
+                    let call = if use_universal_focalizer {
+                        format!(
+                            "{indent}story_core::universal::read_interiority::<_, CharTag_{w}>(&__active_pov, &{w}, \"{th}\");"
+                        )
+                    } else {
+                        format!(
+                            "{indent}story_core::interiority::<CharTag_{w}>(&__active_pov, &{w}, \"{th}\");"
+                        )
+                    };
+                    emit_line(&mut code, &mut line_map, call, md_line, &prose, directive);
+                }
+            }
+            "fsm" => {
+                if let Some((arc_name, init_state)) = arg.split_once(':') {
+                    let a = slug(arc_name);
+                    let st = slug(init_state);
+                    let var = format!("fsm_{a}");
+                    let decl = if declared_tags.insert(format!("FsmState_{st}")) {
+                        format!("#[allow(non_camel_case_types, dead_code)] struct FsmState_{st}; ")
+                    } else {
+                        String::new()
+                    };
+                    active_arcs.push(var.clone());
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!("{indent}{decl}let {var} = story_core::universal::StateMachine::<FsmState_{st}>::init();"),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "transition" => {
+                if let Some((arc_name, trans)) = arg.split_once(':') {
+                    if let Some((from_s, to_s)) = trans.split_once("->") {
+                        let a = slug(arc_name);
+                        let fs = slug(from_s);
+                        let ts = slug(to_s);
+                        let var = format!("fsm_{a}");
+                        let mut decls = String::new();
+                        if declared_tags.insert(format!("FsmState_{fs}")) {
+                            decls.push_str(&format!("#[allow(non_camel_case_types, dead_code)] struct FsmState_{fs}; "));
+                        }
+                        if declared_tags.insert(format!("FsmState_{ts}")) {
+                            decls.push_str(&format!("#[allow(non_camel_case_types, dead_code)] struct FsmState_{ts}; "));
+                        }
+                        emit_line(
+                            &mut code,
+                            &mut line_map,
+                            format!("{indent}{decls}let {var} = {var}.step::<FsmState_{fs}, FsmState_{ts}>();"),
+                            md_line,
+                            &prose,
+                            directive,
+                        );
+                    }
+                }
+            }
+            "claim" => {
+                if let Some((who, rest)) = arg.split_once(':') {
+                    let w = slug(who);
+                    let (prop_raw, mod_raw) = match rest.trim().rsplit_once(char::is_whitespace) {
+                        Some((p, m)) => (p.trim(), m.trim().trim_matches(|c| c == '[' || c == ']')),
+                        None => (rest.trim(), "observed"),
+                    };
+                    let p = slug(prop_raw);
+                    let modality = match mod_raw.to_ascii_lowercase().as_str() {
+                        "observed" => "Observed",
+                        "told" => "Told",
+                        "inferred" | "subtext" => "Inferred",
+                        "unreliable" | "subjective" => "Unreliable",
+                        "reader_only" | "irony" => "ReaderOnly",
+                        _ => "Observed",
+                    };
+                    let decl = if declared_tags.insert(format!("Prop_{p}")) {
+                        format!("#[allow(non_camel_case_types, dead_code)] struct Prop_{p}; ")
+                    } else {
+                        String::new()
+                    };
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!(
+                            "{indent}{decl}let {w}_claim_{p} = story_core::universal::Claim::<Prop_{p}, story_core::universal::{modality}>::hold(&{w}); let _ = &{w}_claim_{p};"
+                        ),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "upgrade" => {
+                if let Some((who, rest)) = arg.split_once(':') {
+                    let w = slug(who);
+                    let (prop_raw, mod_raw) = match rest.trim().rsplit_once(char::is_whitespace) {
+                        Some((p, m)) => (p.trim(), m.trim().trim_matches(|c| c == '[' || c == ']')),
+                        None => (rest.trim(), "observed"),
+                    };
+                    let p = slug(prop_raw);
+                    let modality = match mod_raw.to_ascii_lowercase().as_str() {
+                        "told" => "Told",
+                        _ => "Observed",
+                    };
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!(
+                            "{indent}let {w}_claim_{p} = {w}_claim_{p}.upgrade::<story_core::universal::{modality}>(&{w}); let _ = &{w}_claim_{p};"
+                        ),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "rely" => {
+                if let Some((who, prop_raw)) = arg.split_once(':') {
+                    let w = slug(who);
+                    let p = slug(prop_raw);
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!("{indent}story_core::universal::require_grounded(&{w}, &{w}_claim_{p});"),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "story_time" => {
+                if let Ok(t) = arg.trim().parse::<i64>() {
+                    current_story_time = t;
+                }
+            }
+            "event" => {
+                let (ev_name, ev_t) = if let Some((name, t_str)) = arg.split_once('@') {
+                    (slug(name), t_str.trim().parse::<i64>().unwrap_or(current_story_time))
+                } else {
+                    (slug(arg), current_story_time)
+                };
+                event_times.insert(ev_name.clone(), ev_t);
+                emit_line(
+                    &mut code,
+                    &mut line_map,
+                    format!("{indent}const _EV_TIME_{ev_name}: i64 = {ev_t}; let _ = _EV_TIME_{ev_name};"),
+                    md_line,
+                    &prose,
+                    directive,
+                );
+            }
+            "requires_before" => {
+                if let Some((earlier, later)) = arg.split_once("->") {
+                    let e1 = slug(earlier);
+                    let e2 = slug(later);
+                    let t1 = event_times.get(&e1).copied().unwrap_or(current_story_time);
+                    let t2 = event_times.get(&e2).copied().unwrap_or(current_story_time);
+                    const_idx += 1;
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!(
+                            "{indent}const _FABULA_{const_idx}: () = assert!({t1} <= {t2}, \"Fabula anachronism: `{e1}` (t={t1}) must precede `{e2}` (t={t2})\"); let _ = _FABULA_{const_idx};"
+                        ),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "private_thought" => {
+                if let Some((who, sec)) = arg.split_once(':') {
+                    let w = slug(who);
+                    let s = slug(sec);
+                    let decl = if declared_tags.insert(format!("Secret_{s}")) {
+                        format!("#[allow(non_camel_case_types, dead_code)] struct Secret_{s}; ")
+                    } else {
+                        String::new()
+                    };
+                    reader_thoughts.insert(s.clone());
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!(
+                            "{indent}{decl}let __reader_knows_{s} = story_core::private_thought::<Secret_{s}>(&{w}); let _ = &__reader_knows_{s};"
+                        ),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "dramatic_irony" => {
+                if let Some((who, sec)) = arg.split_once(':') {
+                    let w = slug(who);
+                    let s = slug(sec);
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!("{indent}story_core::dramatic_irony(&{w}, &__reader_knows_{s});"),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "confess" => {
+                if let Some((route, sec)) = arg.split_once(':') {
+                    if let Some((speaker, listener)) = route.split_once("->") {
+                        let sp = slug(speaker);
+                        let li = slug(listener);
+                        let s = slug(sec);
+                        let stmt = if reader_thoughts.contains(&s) {
+                            format!(
+                                "{indent}let {li}_knows_{s} = story_core::confess(&{sp}, &__reader_knows_{s}, &{li}); let _ = &{li}_knows_{s};"
+                            )
+                        } else {
+                            let decl = if declared_tags.insert(format!("Secret_{s}")) {
+                                format!("#[allow(non_camel_case_types, dead_code)] struct Secret_{s}; ")
+                            } else {
+                                String::new()
+                            };
+                            format!(
+                                "{indent}{decl}let {li}_knows_{s} = story_core::tell(&{sp}, &story_core::discover::<Secret_{s}>(&{sp}), &{li}); let _ = &{li}_knows_{s};"
+                            )
+                        };
+                        emit_line(
+                            &mut code,
+                            &mut line_map,
+                            stmt,
+                            md_line,
+                            &prose,
+                            directive,
+                        );
+                    }
+                }
+            }
+            "imply" => {
+                if let Some((route, meaning)) = arg.split_once(':') {
+                    if let Some((speaker, listener)) = route.split_once("->") {
+                        if let Some((surface, implied)) = meaning.split_once("=>") {
+                            let sp = slug(speaker);
+                            let li = slug(listener);
+                            let sf = slug(surface);
+                            let im = slug(implied);
+                            let mut decls = String::new();
+                            if declared_tags.insert(format!("Surface_{sf}")) {
+                                decls.push_str(&format!("#[allow(non_camel_case_types, dead_code)] struct Surface_{sf}; "));
+                            }
+                            if declared_tags.insert(format!("Implied_{im}")) {
+                                decls.push_str(&format!("#[allow(non_camel_case_types, dead_code)] struct Implied_{im}; "));
+                            }
+                            emit_line(
+                                &mut code,
+                                &mut line_map,
+                                format!(
+                                    "{indent}{decls}let subtext_{im} = story_core::imply::<Surface_{sf}, Implied_{im}>(&{sp}, &{li}); let _ = &subtext_{im};"
+                                ),
+                                md_line,
+                                &prose,
+                                directive,
+                            );
+                        }
+                    }
+                }
+            }
+            "read_subtext" => {
+                if let Some((who, implied)) = arg.split_once(':') {
+                    let w = slug(who);
+                    let im = slug(implied);
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!(
+                            "{indent}let {w}_signal_{im} = story_core::read_subtext(&{w}, &subtext_{im}); let _ = &{w}_signal_{im};"
+                        ),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "clarify" => {
+                if let Some((route, implied)) = arg.split_once(':') {
+                    if let Some((speaker, listener)) = route.split_once("->") {
+                        let sp = slug(speaker);
+                        let li = slug(listener);
+                        let im = slug(implied);
+                        emit_line(
+                            &mut code,
+                            &mut line_map,
+                            format!(
+                                "{indent}let {li}_signal_{im} = story_core::clarify(&{sp}, &{li}, subtext_{im});"
+                            ),
+                            md_line,
+                            &prose,
+                            directive,
+                        );
+                    }
+                }
+            }
+            "act_explicit" => {
+                if let Some((who, implied)) = arg.split_once(':') {
+                    let w = slug(who);
+                    let im = slug(implied);
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!("{indent}story_core::act_explicit(&{w}, &{w}_signal_{im});"),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "unreliable" => {
+                if let Some((who, claim)) = arg.split_once(':') {
+                    let w = slug(who);
+                    let cl = slug(claim);
+                    let decl = if declared_tags.insert(format!("Claim_{cl}")) {
+                        format!("#[allow(non_camel_case_types, dead_code)] struct Claim_{cl}; ")
+                    } else {
+                        String::new()
+                    };
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!(
+                            "{indent}{decl}let claim_{cl} = story_core::unreliable_claim::<Claim_{cl}>(&{w}); let _ = &claim_{cl};"
+                        ),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "corroborate" => {
+                if let Some((witness, claim)) = arg.split_once(':') {
+                    let w = slug(witness);
+                    let cl = slug(claim);
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!(
+                            "{indent}let claim_{cl} = story_core::corroborate(&{w}, claim_{cl});"
+                        ),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "rely_canon" => {
+                if let Some((who, claim)) = arg.split_once(':') {
+                    let w = slug(who);
+                    let cl = slug(claim);
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!("{indent}story_core::rely_canon(&{w}, &claim_{cl});"),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "ambiguous" => {
+                if let Some((key, opts)) = arg.split_once(':') {
+                    if let Some((opt_a, opt_b)) = opts.split_once('|') {
+                        let k = slug(key);
+                        let a = slug(opt_a);
+                        let b = slug(opt_b);
+                        emit_line(
+                            &mut code,
+                            &mut line_map,
+                            format!(
+                                "{indent}#[allow(non_camel_case_types, dead_code)] struct AmbA_{k}_{a}; #[allow(non_camel_case_types, dead_code)] struct AmbB_{k}_{b}; let amb_{k} = story_core::plant_ambiguity::<AmbA_{k}_{a}, AmbB_{k}_{b}>();"
+                            ),
+                            md_line,
+                            &prose,
+                            directive,
+                        );
+                    }
+                }
+            }
+            "preserve_ambiguity" => {
+                let k = slug(arg);
+                emit_line(
+                    &mut code,
+                    &mut line_map,
+                    format!("{indent}story_core::preserve_ambiguity(amb_{k});"),
+                    md_line,
+                    &prose,
+                    directive,
+                );
+            }
+            "resolve_ambiguity" => {
+                if let Some((key, chosen)) = arg.split_once("=>") {
+                    let k = slug(key);
+                    let c = escape_rust_str(chosen.trim());
+                    emit_line(
+                        &mut code,
+                        &mut line_map,
+                        format!("{indent}story_core::resolve_ambiguity(amb_{k}, \"{c}\");"),
+                        md_line,
+                        &prose,
+                        directive,
+                    );
+                }
+            }
+            "arc_start" => {
+                if let Some((pair, stage)) = arg.split_once(':') {
+                    if let Some((a_raw, b_raw)) = pair.split_once('&') {
+                        let a = slug(a_raw);
+                        let b = slug(b_raw);
+                        let st = stage.trim();
+                        let var = format!("arc_{a}_{b}");
+                        active_arcs.push(var.clone());
+                        emit_line(
+                            &mut code,
+                            &mut line_map,
+                            format!(
+                                "{indent}let {var} = story_core::romance::SlowBurn::<story_core::romance::{st}>::start(&{a}, &{b});"
+                            ),
+                            md_line,
+                            &prose,
+                            directive,
+                        );
+                    }
+                }
+            }
+            "arc_step" => {
+                if let Some((pair, trans)) = arg.split_once(':') {
+                    if let Some((a_raw, b_raw)) = pair.split_once('&') {
+                        if let Some((from_s, to_s)) = trans.split_once("->") {
+                            let a = slug(a_raw);
+                            let b = slug(b_raw);
+                            let var = format!("arc_{a}_{b}");
+                            let fs = from_s.trim();
+                            let ts = to_s.trim();
+                            emit_line(
+                                &mut code,
+                                &mut line_map,
+                                format!(
+                                    "{indent}let {var} = {var}.step::<story_core::romance::{fs}, story_core::romance::{ts}>();"
+                                ),
+                                md_line,
+                                &prose,
+                                directive,
+                            );
+                        }
+                    }
+                }
+            }
             _ => {
                 emit_line(
                     &mut code,
@@ -672,18 +1222,46 @@ fn lower_markdown(
         }
     }
 
+    if in_scene_pov {
+        code.push("    core::mem::drop(__active_pov);".into());
+    }
     if in_pov_thread {
         code.push("        });".into());
     }
     if in_pov_scope {
         code.push("    });".into());
     }
+    for var in active_arcs {
+        code.push(format!("    {var}.finish();"));
+    }
     code.push("}".into());
 
-    (code.join("\n"), line_map, cheats)
+    (code.join("\n"), line_map, cheats, directive_count)
 }
 
-fn classify_error(header: &str) -> &'static str {
+fn classify_error(header: &str, tag: Option<&str>) -> &'static str {
+    if let Some(t) = tag {
+        if t.starts_with("interiority") && (header.contains("E0308") || header.contains("E0277")) {
+            return "HEAD-HOPPING / FOCALIZATION VIOLATION (wrong scene POV holder)";
+        }
+        if t.starts_with("rely_canon") && header.contains("E0308") {
+            return "UNRELIABLE NARRATOR QUARANTINE (uncorroborated claim treated as canon)";
+        }
+        if t.starts_with("rely ") && header.contains("E0277") {
+            return "UNGROUNDED EPISTEMIC RELIANCE (Inferred / Unreliable / ReaderOnly treated as grounded)";
+        }
+        if t.starts_with("act_explicit") && header.contains("E0308") {
+            return "SUBTEXT vs EXPLICIT CONFLATION (inferred cue treated as spoken promise)";
+        }
+        if (t.starts_with("arc_step") || t.starts_with("transition"))
+            && (header.contains("E0277") || header.contains("E0308"))
+        {
+            return "STATE MACHINE TRANSITION ERROR (skipped or invalid arc stage)";
+        }
+        if t.starts_with("requires_before") && header.contains("E0080") {
+            return "FABULA ANACHRONISM (story-time causality violation)";
+        }
+    }
     if header.contains("E0499") {
         "TIMELINE / BILOCATION (mutable aliasing)"
     } else if header.contains("E0505") || header.contains("E0597") {
@@ -731,9 +1309,22 @@ fn check_manuscript(
         }
     };
 
-    let (rs_code, line_map, cheats) = lower_markdown(&md_text, allow_cheats);
+    let (rs_code, line_map, cheats, directive_count) = lower_markdown(&md_text, allow_cheats);
     if dump_rs {
         println!("{rs_code}");
+    }
+    if directive_count == 0 {
+        let md_name = md_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("manuscript.md");
+        println!("================================================================");
+        println!("  NOVELC EDITORIAL PREFILTER :: {md_name}");
+        println!("================================================================");
+        println!("NOTICE: 0 `@` editorial directives found in {md_name}.");
+        println!("Raw prose is not checked until annotated with `<!-- @... -->` tags.");
+        println!("Tip: Run `python3 adapters/extract_prose.py {}` to auto-extract directives locally.", md_path.display());
+        return true;
     }
 
     let gen_dir = root.join("target").join("novelc-gen");
@@ -813,7 +1404,6 @@ fn check_manuscript(
     for i in 0..stderr_lines.len() {
         let line = stderr_lines[i];
         if line.starts_with("error") && !line.starts_with("error: aborting due to") {
-            let category = classify_error(line).to_string();
             let mut mapped: Option<SourceLine> = None;
             if let Some(loc_line) = stderr_lines.get(i + 1) {
                 if let Some(pos) = loc_line.find("manuscript_lowered.rs:") {
@@ -825,6 +1415,7 @@ fn check_manuscript(
                     }
                 }
             }
+            let category = classify_error(line, mapped.as_ref().map(|s| s.tag.as_str())).to_string();
             findings.push((category, mapped, line.to_string()));
         }
     }
@@ -852,6 +1443,103 @@ fn check_manuscript(
     false
 }
 
+fn run_timeline_cmd(args: &[String]) -> ExitCode {
+    if args.len() < 3 {
+        eprintln!("Usage: novelc timeline <manuscript.md> [--reorder clip1,clip2,...] [--export-otio out.otio.json]");
+        return ExitCode::from(2);
+    }
+    let md_path = PathBuf::from(&args[2]);
+    let md_text = match fs::read_to_string(&md_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("novelc timeline: failed to read {}: {e}", md_path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let mut clips = nle::parse_segmented_timeline(&md_text);
+    if let Some(pos) = args.iter().position(|a| a == "--reorder") {
+        if let Some(order_str) = args.get(pos + 1) {
+            let order: Vec<String> = order_str
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            match nle::reorder_discourse_track(clips, &order) {
+                Ok(reordered) => clips = reordered,
+                Err(e) => {
+                    eprintln!("novelc timeline: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    }
+
+    let report = nle::analyze_timeline(clips);
+    let md_name = md_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("manuscript.md");
+
+    println!("================================================================");
+    println!("  NOVELC NLE SEGMENTED DATAFLOW ANALYZER :: {md_name}");
+    println!("  Clips: {} | Errors: {} | Syuzhet Notes: {}", report.clips.len(), report.error_count, report.warn_count);
+    println!("================================================================");
+    println!("Discourse Track (Syuzhet -> Fabula intervals):");
+    for c in &report.clips {
+        let loc = if c.location.is_empty() { "-" } else { c.location.as_str() };
+        println!(
+            "  [{:02}] {:20} | story=[{}..{}] | loc={:<18} | ops={}",
+            c.discourse_index,
+            c.clip_id,
+            c.story_start,
+            c.story_end,
+            loc,
+            c.ops.len()
+        );
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--export-otio") {
+        if let Some(otio_out) = args.get(pos + 1) {
+            let out_p = PathBuf::from(otio_out);
+            match nle::export_otio_json(&report, md_name, &out_p) {
+                Ok(()) => println!("\nExported OpenTimelineIO clip graph: {}", out_p.display()),
+                Err(e) => {
+                    eprintln!("novelc timeline: OTIO export failed: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+
+    if report.diagnostics.is_empty() {
+        println!("\nPASS: 0 NLE track collisions, fabula def-use errors, epistemic taint leaks, or unresolved setups.");
+        return ExitCode::SUCCESS;
+    }
+
+    println!();
+    for (idx, d) in report.diagnostics.iter().enumerate() {
+        println!(
+            "{}. [{} :: {}] {} ({}:L{})",
+            idx + 1,
+            d.severity,
+            d.pass,
+            d.clip_id,
+            md_name,
+            d.md_line
+        );
+        println!("   {}", d.message);
+        println!("   {}", d.detail);
+    }
+
+    if report.error_count == 0 {
+        println!("\nPASS (with {} syuzhet note(s)).", report.warn_count);
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let root = find_workspace_root();
@@ -859,6 +1547,9 @@ fn main() -> ExitCode {
     if args.get(1).map(String::as_str) == Some("demo") {
         let demos = [
             "manuscripts/clean_draft.md",
+            "manuscripts/carmilla_ch5_pg10007.md",
+            "manuscripts/slowburn_yuri_clean.md",
+            "manuscripts/slowburn_yuri_broken.md",
             "manuscripts/broken_borrowck.md",
             "manuscripts/broken_pov_telepathy.md",
             "manuscripts/broken_epistemic.md",
@@ -868,13 +1559,18 @@ fn main() -> ExitCode {
             let _ = check_manuscript(&root, &p, false, false, false);
             println!();
         }
-        println!("Tip: Run `cargo test --workspace --doc -- --show-output` to see raw rustc plot-hole diagnostics for the 7-book Harry Potter workspace.");
+        println!("Tip: Run `cargo run -p novelc -- timeline manuscripts/nonlinear_cold_open.md` for non-linear NLE clip dataflow analysis.");
         return ExitCode::SUCCESS;
+    }
+
+    if args.get(1).map(String::as_str) == Some("timeline") {
+        return run_timeline_cmd(&args);
     }
 
     if args.len() < 3 || args[1] != "check" {
         eprintln!("Usage:");
         eprintln!("  novelc check <manuscript.md> [--allow-cheats] [--dump-rs] [--summary-only]");
+        eprintln!("  novelc timeline <manuscript.md> [--reorder clip1,clip2,...] [--export-otio out.otio.json]");
         eprintln!("  novelc demo");
         return ExitCode::from(2);
     }
