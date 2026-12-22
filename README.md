@@ -4,6 +4,8 @@
 
 The workspace uses only the Rust standard library and declares no external crates in `Cargo.toml`. `novelc check` lowers Markdown directive comments to Rust, invokes `rustc --emit=metadata` (skipping LLVM codegen; roughly 75 ms per check), and maps compiler diagnostics back to Markdown line numbers and prose lines.
 
+This is a response to a "rewrite all of harry potter books in rust" meme, representing the worst type of "fan", just because it's possible and it being possible is funny.
+
 ## Quick Start
 
 To run the seven-crate Harry Potter chronicle:
