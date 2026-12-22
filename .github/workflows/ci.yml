@@ -45,11 +45,13 @@ jobs:
           cargo run -p novelc -- timeline manuscripts/series_harry_potter
           cargo run -p novelc -- timeline manuscripts/series_lotr
           python3 -c 'import json, pathlib; d = json.loads(pathlib.Path("target/cold_open.otio.json").read_text()); assert d["OTIO_SCHEMA"] == "Timeline.1" and len(d["tracks"]["children"][0]["children"]) == 4'
-      - name: Run 6-genre universal IR, empirical scaling, and raw-prose perturbation benchmarks
+      - name: Run 6-genre universal IR, empirical scaling, raw-prose perturbation, known-vs-speculated, and Tier-1 deterministic scan tests
         run: |
           python3 benchmarks/bench_gutenberg_corpus.py --offline-fixtures
           python3 benchmarks/bench_metrics.py
           python3 benchmarks/bench_raw_prose_honest.py --min-recall 0.80
+          python3 benchmarks/test_deterministic_scan.py
+          python3 benchmarks/bench_known_vs_speculated.py
       - name: Verify untagged prose offline extractor
         run: |
           python3 -c 'import pathlib; pathlib.Path("target/raw_sample.md").write_text("Hana thought the rain would never stop.\n\"Are you okay?\" Rin asked.\n---\nRin wondered if Hana noticed.\n")'

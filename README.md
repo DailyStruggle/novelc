@@ -49,14 +49,14 @@ python3 benchmarks/bench_metrics.py
 python3 benchmarks/bench_raw_prose_honest.py
 ```
 
-To auto-annotate an untagged raw Markdown draft locally (using loopback Ollama `gemma4:26b`, or `--offline` deterministic heuristics) and run `rustc` on it, or run the neuro-symbolic Pass 6 continuity discovery scanner (verbatim-quoted local Ollama extraction -> Rust calendar/arithmetic/attribute constraint solver):
+To auto-annotate an untagged raw Markdown draft locally (`extract_prose.py`) or run the deterministic-first continuity scanner (`discover_anomalies.py` + `deterministic_scan.py`), which scans 100% of a manuscript without an LLM by default and reserves loopback Ollama strictly for opt-in verification (`--llm-verify`, 1 call per flagged diagnostic) or deep semantic extraction (`--llm-enrich`):
 
 ```bash
 python3 adapters/extract_prose.py path/to/raw_chapter.md --check
 python3 adapters/extract_prose.py path/to/raw_chapter.md --offline --check
-python3 adapters/discover_anomalies.py path/to/novel.txt --mode calendar --prefilter --model gemma4:31b
-python3 adapters/discover_anomalies.py path/to/novel.txt --mode ownership --prefilter --rustc --model gemma4:31b
-python3 adapters/discover_anomalies.py path/to/novel.txt --mode provenance --prefilter --model gemma4:31b
+python3 adapters/discover_anomalies.py path/to/novel.txt
+python3 adapters/discover_anomalies.py path/to/novel.txt --llm-verify --model gemma4:31b
+python3 adapters/discover_anomalies.py path/to/novel.txt --mode ownership --llm-enrich --prefilter --rustc --model gemma4:31b
 ```
 
 To run the `chapter!` proc-macro and social-circle typestate examples:

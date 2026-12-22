@@ -95,6 +95,11 @@ pub enum ClipOp {
     ResolveAmbiguity { key: String, chosen: String },
     FsmInit { arc: String, state: String },
     FsmStep { arc: String, from: String, to: String },
+    FsmRequire { arc: String, expected: String },
+    RecordEvent { log: String, event: String },
+    ReplayOrder { log: String, items: Vec<String>, reverse: bool },
+    AvailableAfter { item: String, min_date: String },
+    ClipDate { date_raw: String },
     Claim { who: String, prop: String, level: EpistemicLevel },
     Upgrade { who: String, prop: String, level: EpistemicLevel },
     Rely { who: String, prop: String },
@@ -921,6 +926,89 @@ fn parse_segmented_timeline_with_source(
                     }
                 }
             }
+            "require_fsm" => {
+                // Syntax: `@require_fsm arc_name: expected_state`
+                if let Some((arc_raw, st_raw)) = arg.split_once(':') {
+                    let arc = slug(arc_raw);
+                    let expected = slug(st_raw);
+                    if !arc.is_empty() && !expected.is_empty() {
+                        push_op(ClipOp::FsmRequire { arc, expected });
+                    }
+                }
+            }
+            "record" => {
+                // Syntax: `@record wand_history: James`
+                if let Some((log_raw, ev_raw)) = arg.split_once(':') {
+                    let log = slug(log_raw);
+                    let event = slug(ev_raw);
+                    if !log.is_empty() && !event.is_empty() {
+                        push_op(ClipOp::RecordEvent { log, event });
+                    }
+                }
+            }
+            "replay_reverse" => {
+                // Syntax: `@replay_reverse deaths: Lily, James`
+                if let Some((log_raw, list_raw)) = arg.split_once(':') {
+                    let log = slug(log_raw);
+                    let items: Vec<String> = list_raw
+                        .split(',')
+                        .map(slug)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !log.is_empty() && items.len() >= 2 {
+                        push_op(ClipOp::ReplayOrder {
+                            log,
+                            items,
+                            reverse: true,
+                        });
+                    }
+                }
+            }
+            "replay_forward" => {
+                // Syntax: `@replay_forward deaths: James, Lily`
+                if let Some((log_raw, list_raw)) = arg.split_once(':') {
+                    let log = slug(log_raw);
+                    let items: Vec<String> = list_raw
+                        .split(',')
+                        .map(slug)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !log.is_empty() && items.len() >= 2 {
+                        push_op(ClipOp::ReplayOrder {
+                            log,
+                            items,
+                            reverse: false,
+                        });
+                    }
+                }
+            }
+            "available" => {
+                // Syntax: `@available playstation >= 1994-12-03` or `@available playstation >= 1995`
+                if let Some((item_raw, date_part)) = arg.split_once(">=") {
+                    let item = slug(item_raw);
+                    let raw_d = date_part.trim();
+                    let min_date = if raw_d.len() == 4 && raw_d.chars().all(|c| c.is_ascii_digit()) {
+                        format!("{raw_d}-01-01")
+                    } else {
+                        raw_d.to_string()
+                    };
+                    if !item.is_empty() && !min_date.is_empty() {
+                        push_op(ClipOp::AvailableAfter { item, min_date });
+                    }
+                }
+            }
+            "clip_date" => {
+                // Syntax: `@clip_date 1994-08-01` or `@clip_date 1994`
+                let raw_d = arg.trim();
+                let norm = if raw_d.len() == 4 && raw_d.chars().all(|c| c.is_ascii_digit()) {
+                    format!("{raw_d}-01-01")
+                } else {
+                    raw_d.to_string()
+                };
+                if !norm.is_empty() {
+                    push_op(ClipOp::ClipDate { date_raw: norm });
+                }
+            }
             _ => {}
         }
     }
@@ -1045,6 +1133,8 @@ struct FabulaState {
     destroyed_items: HashMap<String, (i64, String, usize)>,
     /// Established world capabilities/mechanisms/resources available for `@transit` and `@revive`
     established: HashMap<String, String>,
+    /// Ordered causal event logs (`@record <log>: <event>` plus implicit `deaths` log from `@die`)
+    event_logs: HashMap<String, Vec<(String, i64, String, usize)>>,
 }
 
 fn meet_fabula_states(group: &str, branch_exits: &[(String, FabulaState)]) -> FabulaState {
@@ -1416,6 +1506,12 @@ fn eval_clip(
                     state
                         .dead_at
                         .insert(who.clone(), (c.story_start, c.clip_id.clone(), lop.md_line));
+                    state.event_logs.entry("deaths".to_string()).or_default().push((
+                        who.clone(),
+                        c.story_start,
+                        c.clip_id.clone(),
+                        lop.md_line,
+                    ));
                 }
             }
             ClipOp::Establish { mechanism } => {
@@ -1772,6 +1868,116 @@ fn eval_clip(
                     }
                 }
             },
+            ClipOp::FsmRequire { arc, expected } => match state.fsm_state.get(arc) {
+                Some((cur_st, _)) if cur_st == expected => {}
+                Some((cur_st, src_clip)) => {
+                    diags.push(NleDiagnostic {
+                        pass: Cow::Borrowed("FABULA STATE MACHINE VIOLATION"),
+                        severity: Cow::Borrowed("ERROR"),
+                        clip_id: c.clip_id.clone(),
+                        source_file: c.source_file.clone(),
+                        md_line: lop.md_line,
+                        message: format!(
+                            "Arc `{arc}` requires state `{expected}` at story_time={}, but current fabula state is `{cur_st}`",
+                            c.story_start
+                        ),
+                        detail: format!("Last state set in clip `{src_clip}`"),
+                    });
+                }
+                None => {
+                    if let Some(gap) = state.fsm_branch_gap.get(arc) {
+                        diags.push(NleDiagnostic {
+                            pass: Cow::Borrowed(
+                                "CFG BRANCH DATAFLOW :: FSM STATE DIVERGED ACROSS BRANCHES",
+                            ),
+                            severity: Cow::Borrowed("ERROR"),
+                            clip_id: c.clip_id.clone(),
+                            source_file: c.source_file.clone(),
+                            md_line: lop.md_line,
+                            message: format!(
+                                "Arc `{arc}` requires `{expected}` after merge, but branches do not agree"
+                            ),
+                            detail: gap.clone(),
+                        });
+                    } else {
+                        diags.push(NleDiagnostic {
+                            pass: Cow::Borrowed("FABULA STATE MACHINE VIOLATION"),
+                            severity: Cow::Borrowed("ERROR"),
+                            clip_id: c.clip_id.clone(),
+                            source_file: c.source_file.clone(),
+                            md_line: lop.md_line,
+                            message: format!(
+                                "Arc `{arc}` requires `{expected}` before `@fsm {arc}: ...` in fabula time"
+                            ),
+                            detail: format!("Tag: @{}", lop.tag),
+                        });
+                    }
+                }
+            },
+            ClipOp::RecordEvent { log, event } => {
+                state.event_logs.entry(log.clone()).or_default().push((
+                    event.clone(),
+                    c.story_start,
+                    c.clip_id.clone(),
+                    lop.md_line,
+                ));
+            }
+            ClipOp::ReplayOrder {
+                log,
+                items,
+                reverse,
+            } => {
+                let recorded = state.event_logs.get(log);
+                let mut prev: Option<(usize, &str)> = None;
+                for item in items {
+                    let pos = recorded.and_then(|v| v.iter().position(|(ev, _, _, _)| ev == item));
+                    match pos {
+                        None => {
+                            diags.push(NleDiagnostic {
+                                pass: Cow::Borrowed("CAUSAL ORDER / REPLAY VIOLATION"),
+                                severity: Cow::Borrowed("ERROR"),
+                                clip_id: c.clip_id.clone(),
+                                source_file: c.source_file.clone(),
+                                md_line: lop.md_line,
+                                message: format!(
+                                    "Replay of `{log}` includes `{item}`, which was never recorded in fabula time"
+                                ),
+                                detail: format!("Tag: @{}", lop.tag),
+                            });
+                        }
+                        Some(idx) => {
+                            if let Some((prev_idx, prev_item)) = prev {
+                                let valid = if *reverse {
+                                    idx < prev_idx
+                                } else {
+                                    idx > prev_idx
+                                };
+                                if !valid {
+                                    let dir = if *reverse {
+                                        "reverse (LIFO)"
+                                    } else {
+                                        "forward (FIFO)"
+                                    };
+                                    diags.push(NleDiagnostic {
+                                        pass: Cow::Borrowed("CAUSAL ORDER / REPLAY VIOLATION"),
+                                        severity: Cow::Borrowed("ERROR"),
+                                        clip_id: c.clip_id.clone(),
+                                        source_file: c.source_file.clone(),
+                                        md_line: lop.md_line,
+                                        message: format!(
+                                            "`{log}` {dir} replay emitted `{prev_item}` before `{item}`, contradicting recorded fabula order"
+                                        ),
+                                        detail: format!(
+                                            "Recorded indices in `{log}`: `{prev_item}`=#{prev_idx}, `{item}`=#{idx}"
+                                        ),
+                                    });
+                                }
+                            }
+                            prev = Some((idx, item.as_str()));
+                        }
+                    }
+                }
+            }
             ClipOp::Claim { who, prop, level } | ClipOp::Upgrade { who, prop, level } => {
                 let key = (who.clone(), prop.clone());
                 state.epistemic_branch_gap.remove(&key);
@@ -2446,9 +2652,11 @@ fn canonical_attr_value(trait_name: &str, val: &str) -> Option<&'static str> {
                 return Some("blonde_fair");
             }
             "gray" | "grey" | "silver" => return Some("gray_silver"),
-            "black" | "dark" | "jet_black" | "raven_black" | "blue_black" => {
+            "black" | "dark" | "jet_black" | "raven_black" | "blue_black" | "raven" | "ebony"
+            | "jet" => {
                 return Some("black_dark");
             }
+            "red" | "crimson" | "scarlet" | "ruby" => return Some("red_crimson"),
             "brown" | "chestnut" | "auburn" => return Some("brown_auburn"),
             _ => {}
         }
@@ -2540,14 +2748,92 @@ fn run_pass6_calendar_and_attributes(
         }
     };
 
-    // Track mod-7 calendar offset per year bucket (None = year-less single-year narrative)
-    let mut mod7_anchor: HashMap<Option<i64>, (i64, String, String, String, usize)> = HashMap::new();
+    // Track mod-7 calendar offset per year bucket (None = year-less narrative epoch, reset on year rollover)
+    let mut mod7_anchor: HashMap<Option<i64>, (i64, i64, String, String, String, usize)> =
+        HashMap::new();
     let mut age_records: HashMap<String, Vec<(i64, i64, String, usize)>> = HashMap::new();
     let mut attr_state: HashMap<(String, String), (String, String, usize)> = HashMap::new();
+    let mut era_bounds: HashMap<String, (i64, String, String, usize)> = HashMap::new();
 
+    // Collect global `@available <item> >= <YYYY-MM-DD>` era bounds before checking clips
     for &ci in fabula_order {
         let c = &clips[ci];
         for lop in &c.ops {
+            if let ClipOp::AvailableAfter { item, min_date } = &lop.op {
+                if let Ok((Some(y), m, d)) = parse_cal_date(min_date) {
+                    era_bounds.insert(
+                        item.clone(),
+                        (
+                            days_from_historical(y, m, d),
+                            min_date.clone(),
+                            c.clip_id.clone(),
+                            lop.md_line,
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    for &ci in fabula_order {
+        let c = &clips[ci];
+        let mut active_clip_date: Option<(i64, String)> = None;
+        for lop in &c.ops {
+            match &lop.op {
+                ClipOp::ClipDate { date_raw } => {
+                    let resolved = resolve_date(date_raw);
+                    if let Ok((Some(y), m, d)) = parse_cal_date(&resolved) {
+                        active_clip_date = Some((days_from_historical(y, m, d), resolved));
+                    }
+                }
+                ClipOp::CalendarAnchor { date_raw, .. } => {
+                    let resolved = resolve_date(date_raw);
+                    if let Ok((Some(y), m, d)) = parse_cal_date(&resolved) {
+                        active_clip_date = Some((days_from_historical(y, m, d), resolved));
+                    }
+                }
+                ClipOp::DateBind { date_raw, .. } => {
+                    if let Ok((Some(y), m, d)) = parse_cal_date(date_raw) {
+                        active_clip_date =
+                            Some((days_from_historical(y, m, d), date_raw.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for lop in &c.ops {
+            // Check item era availability against active clip date (chronological anachronism)
+            let item_used: Option<&str> = match &lop.op {
+                ClipOp::Hold { item, .. }
+                | ClipOp::UseItem { item, .. }
+                | ClipOp::BorrowRead { item, .. }
+                | ClipOp::Transfer { item, .. } => Some(item.as_str()),
+                _ => None,
+            };
+            if let (Some(item_name), Some((clip_day, clip_date_str))) =
+                (item_used, active_clip_date.as_ref())
+            {
+                if let Some((min_day, min_date_str, decl_clip, decl_line)) =
+                    era_bounds.get(item_name)
+                {
+                    if *clip_day < *min_day {
+                        diags.push(NleDiagnostic {
+                            pass: Cow::Borrowed("CALENDAR ANACHRONISM VIOLATION"),
+                            severity: Cow::Borrowed("ERROR"),
+                            clip_id: c.clip_id.clone(),
+                            source_file: c.source_file.clone(),
+                            md_line: lop.md_line,
+                            message: format!(
+                                "Item `{item_name}` used on `{clip_date_str}`, before its earliest availability `{min_date_str}`"
+                            ),
+                            detail: format!(
+                                "Era bound declared in clip `{decl_clip}` (L{decl_line})"
+                            ),
+                        });
+                    }
+                }
+            }
             match &lop.op {
                 ClipOp::CalendarAnchor { date_raw, weekday } => {
                     let resolved = resolve_date(date_raw);
@@ -2555,8 +2841,8 @@ fn run_pass6_calendar_and_attributes(
                     let parsed_wd = parse_weekday(weekday);
                     match (parsed_date, parsed_wd) {
                         (Err(err), _) => {
-                            // If `date_raw` is an unbound symbolic label, skip silently rather than false-flagging
-                            if date_raw.chars().any(|ch| ch.is_ascii_digit()) {
+                            // If `date_raw` is an unbound symbolic label (starts with a letter, e.g. `ch003_today`), skip silently
+                            if date_raw.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
                                 diags.push(NleDiagnostic {
                                     pass: Cow::Borrowed("CALENDAR IMPOSSIBLE DATE"),
                                     severity: Cow::Borrowed("ERROR"),
@@ -2599,33 +2885,15 @@ fn run_pass6_calendar_and_attributes(
                                 let doy =
                                     days_from_civil(ref_y, m, d) - days_from_civil(ref_y, 1, 1);
                                 let off = (wd as i64 - doy).rem_euclid(7);
-                                match mod7_anchor.get(&None) {
-                                    Some((first_off, f_date, f_wd, f_clip, f_line))
-                                        if *first_off != off =>
-                                    {
-                                        let expected_wd =
-                                            (doy + *first_off).rem_euclid(7) as u8;
-                                        diags.push(NleDiagnostic {
-                                            pass: Cow::Borrowed("CALENDAR MOD-7 CONTRADICTION"),
-                                            severity: Cow::Borrowed("ERROR"),
-                                            clip_id: c.clip_id.clone(),
-                                            source_file: c.source_file.clone(),
-                                            md_line: lop.md_line,
-                                            message: format!(
-                                                "`{resolved} = {}` contradicts earlier calendar anchor `{f_date} = {f_wd}` (under that calendar, `{resolved}` must be {})",
-                                                weekday_name(wd),
-                                                weekday_name(expected_wd)
-                                            ),
-                                            detail: format!(
-                                                "Conflicting anchor in clip `{f_clip}` (L{f_line})"
-                                            ),
-                                        });
-                                    }
-                                    None => {
+                                match mod7_anchor.get(&None).cloned() {
+                                    // Moving backward in calendar month/day across fabula order crosses a New Year boundary;
+                                    // start a fresh yearless Mod-7 epoch rather than false-flagging year N vs year N+1.
+                                    Some((_, prev_doy, _, _, _, _)) if doy < prev_doy => {
                                         mod7_anchor.insert(
                                             None,
                                             (
                                                 off,
+                                                doy,
                                                 resolved.clone(),
                                                 weekday_name(wd).to_string(),
                                                 c.clip_id.clone(),
@@ -2633,7 +2901,46 @@ fn run_pass6_calendar_and_attributes(
                                             ),
                                         );
                                     }
-                                    _ => {}
+                                    Some((first_off, prev_doy, f_date, f_wd, f_clip, f_line)) => {
+                                        // Across Feb 28 (doy 58) in a yearless span, a leap year shifts weekday offset by +1 mod 7
+                                        // (so `off = (wd - doy_common) mod 7` shifts by +1 mod 7 when Feb 29 is inserted).
+                                        let crosses_feb29 = prev_doy < 59 && doy >= 59;
+                                        let leap_off = (first_off + 1).rem_euclid(7);
+                                        let consistent =
+                                            off == first_off || (crosses_feb29 && off == leap_off);
+                                        if !consistent {
+                                            let expected_wd =
+                                                (doy + first_off).rem_euclid(7) as u8;
+                                            diags.push(NleDiagnostic {
+                                                pass: Cow::Borrowed("CALENDAR MOD-7 CONTRADICTION"),
+                                                severity: Cow::Borrowed("ERROR"),
+                                                clip_id: c.clip_id.clone(),
+                                                source_file: c.source_file.clone(),
+                                                md_line: lop.md_line,
+                                                message: format!(
+                                                    "`{resolved} = {}` contradicts earlier calendar anchor `{f_date} = {f_wd}` (under that calendar, `{resolved}` must be {})",
+                                                    weekday_name(wd),
+                                                    weekday_name(expected_wd)
+                                                ),
+                                                detail: format!(
+                                                    "Conflicting anchor in clip `{f_clip}` (L{f_line})"
+                                                ),
+                                            });
+                                        }
+                                    }
+                                    None => {
+                                        mod7_anchor.insert(
+                                            None,
+                                            (
+                                                off,
+                                                doy,
+                                                resolved.clone(),
+                                                weekday_name(wd).to_string(),
+                                                c.clip_id.clone(),
+                                                lop.md_line,
+                                            ),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3487,8 +3794,20 @@ pub fn clip_touched_tracks(c: &Clip) -> Vec<String> {
             | ClipOp::ResolveAmbiguity { key, .. } => {
                 tracks.push(format!("amb:{key}"));
             }
-            ClipOp::FsmInit { arc, .. } | ClipOp::FsmStep { arc, .. } => {
+            ClipOp::FsmInit { arc, .. }
+            | ClipOp::FsmStep { arc, .. }
+            | ClipOp::FsmRequire { arc, .. } => {
                 tracks.push(format!("fsm:{arc}"));
+            }
+            ClipOp::RecordEvent { log, .. } | ClipOp::ReplayOrder { log, .. } => {
+                tracks.push(format!("log:{log}"));
+            }
+            ClipOp::AvailableAfter { item, .. } => {
+                tracks.push("calendar:global".into());
+                tracks.push(format!("item:{item}"));
+            }
+            ClipOp::ClipDate { .. } => {
+                tracks.push("calendar:global".into());
             }
             ClipOp::Claim { who, prop, .. }
             | ClipOp::Upgrade { who, prop, .. }
@@ -4442,5 +4761,83 @@ mod tests {
         assert!(passes.contains(&"EPISTEMIC PROVENANCE VIOLATION"), "{passes:?}");
         assert!(rep.diagnostics[0].detail.contains("UNREACHABLE"), "{:?}", rep.diagnostics);
         assert_eq!(rep.error_count, 1);
+    }
+
+    #[test]
+    fn pass6_yearless_mod7_resets_across_new_year_and_ignores_unbound_alphanumeric_labels() {
+        // Nov 18 (Mon, e.g. 1811) -> Aug 2 (Mon, e.g. 1813): month/day rolled backward across New Year -> clean
+        let md_rollover = r#"
+<!-- @clip c1 [10..20] @ Autumn -->
+<!-- @calendar_anchor 11-18 = Monday -->
+<!-- @scene_break -->
+
+<!-- @clip c2 [30..40] @ SummerNextYear -->
+<!-- @calendar_anchor 08-02 = Monday -->
+<!-- @calendar_anchor ch003_today = Saturday -->
+<!-- @scene_break -->
+"#;
+        assert_eq!(analyze_timeline(parse_segmented_timeline(md_rollover)).error_count, 0);
+
+        // Within the same calendar year (Jul 11 = Sat -> Aug 31 = Sat), Mod-7 contradiction MUST still fire!
+        let md_same_year = r#"
+<!-- @clip c1 [10..20] @ July -->
+<!-- @calendar_anchor 07-11 = Saturday -->
+<!-- @scene_break -->
+
+<!-- @clip c2 [30..40] @ August -->
+<!-- @calendar_anchor 08-31 = Saturday -->
+<!-- @scene_break -->
+"#;
+        let rep = analyze_timeline(parse_segmented_timeline(md_same_year));
+        let passes: Vec<&str> = rep.diagnostics.iter().map(|d| d.pass.as_ref()).collect();
+        assert!(passes.contains(&"CALENDAR MOD-7 CONTRADICTION"), "{passes:?}");
+        assert_eq!(rep.error_count, 1);
+    }
+
+    #[test]
+    fn pass2_and_pass6_require_fsm_causal_replay_and_chronological_anachronism() {
+        // 1. `@require_fsm` catches invalid state (e.g. acting after graduation or using pockets while unclothed)
+        let md_fsm_bad = r#"
+<!-- @clip c1 [10..20] @ Deck -->
+<!-- @fsm attire: clothed -->
+<!-- @transition attire: clothed -> unclothed -->
+<!-- @require_fsm attire: clothed -->
+<!-- @scene_break -->
+"#;
+        let rep_fsm = analyze_timeline(parse_segmented_timeline(md_fsm_bad));
+        assert_eq!(rep_fsm.error_count, 1);
+        assert_eq!(rep_fsm.diagnostics[0].pass, "FABULA STATE MACHINE VIOLATION");
+
+        // 2. `@replay_reverse` catches LIFO causal-order violation (e.g. James before Lily when Lily died later)
+        let md_replay_bad = r#"
+<!-- @clip c1 [10..20] @ Hollow -->
+<!-- @die James -->
+<!-- @die Lily -->
+<!-- @scene_break -->
+<!-- @clip c2 [30..40] @ Graveyard -->
+<!-- @replay_reverse deaths: James, Lily -->
+<!-- @scene_break -->
+"#;
+        let rep_bad = analyze_timeline(parse_segmented_timeline(md_replay_bad));
+        assert_eq!(rep_bad.error_count, 1);
+        assert_eq!(rep_bad.diagnostics[0].pass, "CAUSAL ORDER / REPLAY VIOLATION");
+
+        let md_replay_ok = md_replay_bad.replace("James, Lily", "Lily, James");
+        assert_eq!(analyze_timeline(parse_segmented_timeline(&md_replay_ok)).error_count, 0);
+
+        // 3. `@available` + `@clip_date` catches chronological anachronism (e.g. PlayStation in Aug 1994)
+        let md_anach = r#"
+<!-- @clip c1 [10..20] @ Privet -->
+<!-- @available playstation >= 1994-12-03 -->
+<!-- @clip_date 1994-08-01 -->
+<!-- @hold Dudley: playstation -->
+<!-- @scene_break -->
+"#;
+        let rep_an = analyze_timeline(parse_segmented_timeline(md_anach));
+        assert_eq!(rep_an.error_count, 1);
+        assert_eq!(rep_an.diagnostics[0].pass, "CALENDAR ANACHRONISM VIOLATION");
+
+        let md_anach_ok = md_anach.replace("1994-08-01", "1995-09-29");
+        assert_eq!(analyze_timeline(parse_segmented_timeline(&md_anach_ok)).error_count, 0);
     }
 }

@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """
-Neuro-Symbolic Continuity Discovery Scanner (`adapters/discover_anomalies.py`).
+Deterministic-First, LLM-Secondary Continuity Scanner (`adapters/discover_anomalies.py`).
 
-Splits any unannotated novel or story into paragraph-aligned windows, extracts
-atomic verbatim-quoted facts via loopback Ollama (e.g. `gemma4:31b`, `think=False`,
-loopback-only enforced) or deterministic offline regexes, enforces a strict
-verbatim-substring grounding gate so hallucinated facts are discarded before
-compilation, and solves global cross-chapter constraints via `novelc timeline`
-(Passes 1-6: Gregorian & Mod-7 Calendar SAT, Date-Delta Arithmetic, Linear Age
-Progression, Immutable Attribute Drift, Bilocation, Mortality, Ownership).
+Modeled on the corpus-atlas Tier-1/Tier-2 architecture:
+  - Tier 1 (DEFAULT, zero-LLM, milliseconds per 500k-word novel): runs a full-book
+    deterministic scan (`adapters/deterministic_scan.py`) for calendar anchors,
+    date deltas, linear age progression, immutable traits, named deaths,
+    instance-qualified physical ownership, scene co-presence, and diary/note
+    disclosures, then solves global cross-chapter constraints via `novelc timeline`.
+  - Tier 2a (`--llm-verify`, opt-in): sends ONLY the 1-2 conflicting source
+    paragraphs behind each flagged diagnostic to loopback Ollama (e.g. `gemma4:31b`,
+    `think=False`) to verify whether it is a true continuity error vs. a flashback,
+    quoted document, figurative expression, or entity collision.
+  - Tier 2b (`--llm-enrich`, opt-in): runs chunked loopback Ollama extraction with
+    a strict verbatim-substring grounding gate for implicit semantics (oblique
+    transfers, unnamed setups, implicit reveals/knowledge references).
 """
 from __future__ import annotations
 
@@ -24,6 +30,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
+
+_ADAPTER_DIR = pathlib.Path(__file__).resolve().parent
+if str(_ADAPTER_DIR) not in sys.path:
+    sys.path.insert(0, str(_ADAPTER_DIR))
+
+import deterministic_scan as det_scan  # noqa: E402
 
 DEFAULT_OLLAMA_ENDPOINT = "http://127.0.0.1:11434/api/chat"
 DEFAULT_MODEL = "gemma4:31b"
@@ -521,7 +533,10 @@ def extract_ownership_ollama(
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = json.loads(resp.read().decode("utf-8"))
     content = str((raw.get("message") or {}).get("content") or "{}").strip()
-    return json.loads(content)
+    parsed = json.loads(content)
+    if parsed.get("verdict") == "CONFIRMED":
+        parsed["category"] = "true_contradiction"
+    return parsed
 
 
 def build_verified_ownership_markdown(
@@ -570,7 +585,7 @@ def build_verified_ownership_markdown(
                 clip_lines.append(f"<!-- @destroy {actor}: {item} -->")
             else:
                 continue
-            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            clip_lines.append(f"> [src~L{_resolve_orig_line(chunk, q, start_ln)}] {q[:140]}")
             stats["accepted"] += 1
             has_ops = True
 
@@ -596,7 +611,7 @@ def build_verified_ownership_markdown(
                 clip_lines.append(f"<!-- @present {who} -->")
             else:
                 continue
-            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            clip_lines.append(f"> [src~L{_resolve_orig_line(chunk, q, start_ln)}] {q[:140]}")
             stats["accepted"] += 1
             has_ops = True
 
@@ -619,7 +634,7 @@ def build_verified_ownership_markdown(
                 clip_lines.append(f"<!-- @dismiss {setup} -->")
             else:
                 continue
-            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            clip_lines.append(f"> [src~L{_resolve_orig_line(chunk, q, start_ln)}] {q[:140]}")
             stats["accepted"] += 1
             has_ops = True
 
@@ -643,7 +658,7 @@ def build_verified_ownership_markdown(
                 clip_lines.append(f"<!-- @rely {who}: {prop} -->")
             else:
                 continue
-            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            clip_lines.append(f"> [src~L{_resolve_orig_line(chunk, q, start_ln)}] {q[:140]}")
             stats["accepted"] += 1
             has_ops = True
 
@@ -691,7 +706,10 @@ def extract_provenance_ollama(
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = json.loads(resp.read().decode("utf-8"))
     content = str((raw.get("message") or {}).get("content") or "{}").strip()
-    return json.loads(content)
+    parsed = json.loads(content)
+    if parsed.get("verdict") == "CONFIRMED":
+        parsed["category"] = "true_contradiction"
+    return parsed
 
 
 def scan_post_death_appearances(
@@ -861,7 +879,25 @@ def extract_facts_ollama(
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = json.loads(resp.read().decode("utf-8"))
     content = str((raw.get("message") or {}).get("content") or "{}").strip()
-    return json.loads(content)
+    parsed = json.loads(content)
+    if parsed.get("verdict") == "CONFIRMED":
+        parsed["category"] = "true_contradiction"
+    return parsed
+
+
+def _resolve_orig_line(chunk: str, quote: str, fallback_ln: int) -> int:
+    """If `chunk` is prefiltered with `[L12345]` paragraph tags, resolve the original book line for `quote`."""
+    q_norm = _norm_ws(quote)[:40]
+    if q_norm:
+        pos = _norm_ws(chunk).find(q_norm)
+        if pos >= 0:
+            # Map back to last `[L\d+` marker before matching quote in raw chunk
+            approx_raw = chunk[: min(len(chunk), int(pos * 1.15) + 200)]
+            tags = re.findall(r"\[L(\d+)(?:\s*\||\])", approx_raw)
+            if tags:
+                return int(tags[-1])
+    first_tag = re.search(r"\[L(\d+)(?:\s*\||\])", chunk)
+    return int(first_tag.group(1)) if first_tag else fallback_ln
 
 
 def build_verified_directive_markdown(
@@ -893,7 +929,7 @@ def build_verified_directive_markdown(
                 stats["rejected_ungrounded"] += 1
                 continue
             clip_lines.append(f"<!-- @date_bind {lbl} = {d} -->")
-            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            clip_lines.append(f"> [src~L{_resolve_orig_line(chunk, q, start_ln)}] {q[:140]}")
             stats["accepted"] += 1
             has_ops = True
 
@@ -907,7 +943,7 @@ def build_verified_directive_markdown(
                 stats["rejected_ungrounded"] += 1
                 continue
             clip_lines.append(f"<!-- @calendar_anchor {d} = {wd.capitalize()} -->")
-            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            clip_lines.append(f"> [src~L{_resolve_orig_line(chunk, q, start_ln)}] {q[:140]}")
             stats["accepted"] += 1
             has_ops = True
 
@@ -926,7 +962,7 @@ def build_verified_directive_markdown(
                 stats["rejected_ungrounded"] += 1
                 continue
             clip_lines.append(f"<!-- @date_delta {da} -> {db} == {val} {unit} -->")
-            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            clip_lines.append(f"> [src~L{_resolve_orig_line(chunk, q, start_ln)}] {q[:140]}")
             stats["accepted"] += 1
             has_ops = True
 
@@ -944,7 +980,7 @@ def build_verified_directive_markdown(
                 stats["rejected_ungrounded"] += 1
                 continue
             clip_lines.append(f"<!-- @age {who} @ {yr} = {ag} -->")
-            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            clip_lines.append(f"> [src~L{_resolve_orig_line(chunk, q, start_ln)}] {q[:140]}")
             stats["accepted"] += 1
             has_ops = True
 
@@ -959,7 +995,7 @@ def build_verified_directive_markdown(
                 stats["rejected_ungrounded"] += 1
                 continue
             clip_lines.append(f"<!-- @attr {who}.{tr} = {val} -->")
-            clip_lines.append(f"> [src~L{start_ln}] {q[:140]}")
+            clip_lines.append(f"> [src~L{_resolve_orig_line(chunk, q, start_ln)}] {q[:140]}")
             stats["accepted"] += 1
             has_ops = True
 
@@ -970,155 +1006,476 @@ def build_verified_directive_markdown(
     return "\n".join(out) + "\n", stats
 
 
+_VERIFY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["verdict", "category", "reason"],
+    "properties": {
+        "verdict": {"type": "string", "enum": ["CONFIRMED", "FALSE_POSITIVE", "UNCERTAIN"]},
+        "category": {
+            "type": "string",
+            "enum": [
+                "true_contradiction",
+                "flashback_or_history",
+                "quoted_or_hypothetical",
+                "different_entity",
+                "figurative_or_metaphor",
+                "extractor_parse_error",
+                "other",
+            ],
+        },
+        "reason": {"type": "string"},
+    },
+}
+
+_VERIFY_SYSTEM_PROMPT = (
+    "You are an objective editorial continuity verifier auditing a single diagnostic emitted by a formal static analyzer (`novelc`).\n"
+    "You are given the analyzer's diagnostic AND the exact surrounding raw-text passages from the source book.\n"
+    "Decide strictly from the provided source passages whether the diagnostic is:\n"
+    "  - `CONFIRMED`: the source text genuinely asserts the conflicting facts (e.g., an impossible weekday for a date, a wrong elapsed month count, a character acting alive after dying, a real attribute flip, or using an item after transferring/destroying it).\n"
+    "  - `FALSE_POSITIVE`: the extractor misread context (e.g., historical flashback/backstory year, quoted letter or hypothetical 'if he died', two different characters sharing a name, figurative speech, or a regex parsing artifact).\n"
+    "  - `UNCERTAIN`: the excerpt lacks enough context to decide.\n"
+    "When `verdict` is `CONFIRMED`, `category` MUST be `true_contradiction`.\n"
+    "Output ONLY JSON matching the schema. Cite the exact phrasing in `reason` (1-2 concise sentences)."
+)
+
+
+def _extract_source_window(raw_lines: list[str], line_no: int, radius: int = 6, max_chars: int = 1800) -> str:
+    if line_no <= 0 or not raw_lines:
+        return ""
+    lo = max(0, line_no - 1 - radius)
+    hi = min(len(raw_lines), line_no - 1 + radius + 1)
+    chunk: list[str] = []
+    for i in range(lo, hi):
+        ln_txt = raw_lines[i]
+        if len(ln_txt) > 500:
+            ln_txt = ln_txt[:500] + " ...[truncated]"
+        chunk.append(f"L{i + 1}: {ln_txt}")
+    out = "\n".join(chunk)
+    return out[:max_chars]
+
+
+def _find_md_provenance_lines(md_lines: list[str], diag: dict[str, Any]) -> list[int]:
+    """Resolve `[src~L...]` or `[src~<book>:L...]` source line numbers for a `novelc timeline --json` diagnostic."""
+    found: list[int] = []
+    md_line = int(diag.get("md_line") or 0)
+    src_re = re.compile(r"\[src~(?:[^:\]]+:)?L(\d+)\]")
+
+    def _add_near(idx_1based: int) -> None:
+        for off in (0, 1, 2, -1):
+            k = idx_1based - 1 + off
+            if 0 <= k < len(md_lines):
+                m = src_re.search(md_lines[k])
+                if m:
+                    ln = int(m.group(1))
+                    if ln not in found:
+                        found.append(ln)
+                    return
+
+    if md_line > 0:
+        _add_near(md_line)
+
+    # First check explicit `(L<md_line>)` back-references emitted in `detail` (e.g. `Death occurred in clip ch_186 (L718)`)
+    detail = str(diag.get("detail") or "") + " " + str(diag.get("message") or "")
+    for ref_m in re.finditer(r"\(L(\d+)\)", detail):
+        ref_md_ln = int(ref_m.group(1))
+        if ref_md_ln != md_line:
+            _add_near(ref_md_ln)
+        if len(found) >= 3:
+            return found[:3]
+
+    # Fallback: locate any referenced earlier clip/date token in `detail`
+    for token in re.findall(r"\b(?:ch_\d{3}|chunk_\d{3}|\d{4}-\d{2}-\d{2}|\d{2}-\d{2})\b", detail):
+        for idx, ln_txt in enumerate(md_lines, 1):
+            if idx == md_line:
+                continue
+            if token in ln_txt and "<!-- @" in ln_txt:
+                _add_near(idx)
+                break
+        if len(found) >= 2:
+            break
+
+    return found[:3]
+
+
+def verify_diagnostic_ollama(
+    diag_title: str,
+    diag_detail: str,
+    passages: list[tuple[int, str]],
+    *,
+    endpoint: str = DEFAULT_OLLAMA_ENDPOINT,
+    model: str = DEFAULT_MODEL,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    safe_ep = _assert_loopback(endpoint)
+    ctx_blocks = [
+        f"--- SOURCE PASSAGE AROUND LINE {ln} ---\n{txt}"
+        for ln, txt in passages
+        if txt.strip()
+    ]
+    user_msg = (
+        f"DIAGNOSTIC: {diag_title}\n"
+        f"DETAIL: {diag_detail}\n\n"
+        + ("\n\n".join(ctx_blocks) if ctx_blocks else "(no source passage located)")
+    )
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": _VERIFY_SYSTEM_PROMPT},
+            {"role": "user", "content": user_msg},
+        ],
+        "stream": False,
+        "think": False,
+        "format": _VERIFY_SCHEMA,
+        "options": {"temperature": 0.0, "num_ctx": 8192},
+    }
+    req = urllib.request.Request(
+        safe_ep,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    content = str((raw.get("message") or {}).get("content") or "{}").strip()
+    parsed = json.loads(content)
+    if parsed.get("verdict") == "CONFIRMED":
+        parsed["category"] = "true_contradiction"
+    return parsed
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Neuro-symbolic continuity discovery scanner (local LLM + novelc Rust solver).")
-    ap.add_argument("input", help="Path to raw .txt or .md novel/story.")
+    ap = argparse.ArgumentParser(
+        description="Deterministic-first, LLM-secondary continuity scanner (Tier-1 zero-LLM + novelc Rust solver; optional Tier-2 --llm-verify / --llm-enrich)."
+    )
+    ap.add_argument("input", nargs="+", help="Path(s) to raw .txt or .md novel/story (pass multiple files for cross-book series continuity).")
     ap.add_argument("--start-marker", default="", help="Optional substring to begin scanning from.")
     ap.add_argument("--end-marker", default="", help="Optional substring to stop scanning at.")
-    ap.add_argument("--mode", choices=["calendar", "ownership", "provenance"], default="calendar", help="Discovery mode: `calendar` (Pass 6 dates/ages/traits), `ownership` (Passes 1-5 borrow-checker use-after-move/use-after-free/unused-setups), or `provenance` (Pass 7 information-flow reachability + full-book post-death scan).")
+    ap.add_argument(
+        "--mode",
+        choices=["all", "calendar", "ownership", "provenance"],
+        default="all",
+        help="Scan mode: `all` (default in Tier-1 deterministic scan), `calendar`, `ownership`, or `provenance`.",
+    )
+    ap.add_argument(
+        "--llm-verify",
+        action="store_true",
+        help="Tier-2a: run loopback Ollama entailment/context verification ONLY on flagged diagnostics (fast, 1 call per diagnostic).",
+    )
+    ap.add_argument(
+        "--llm-enrich",
+        action="store_true",
+        help="Tier-2b: run chunked loopback Ollama semantic extraction instead of Tier-1 deterministic-only extraction.",
+    )
     ap.add_argument("--rustc", action="store_true", help="Also compile the verified stream through `novelc check` (`rustc --emit=metadata`) for E0382 / unused-variable proofs.")
-    ap.add_argument("--strict-moves-only", action="store_true", help="Allow implicit first-mention `@hold` and report only true use-after-move / use-after-destroy errors (auto-enabled in `--mode ownership`).")
-    ap.add_argument("--max-words", type=int, default=2400, help="Words per extraction window.")
-    ap.add_argument("--max-chunks", type=int, default=0, help="Optional cap on chunks processed (0 = all).")
-    ap.add_argument("--prefilter", action="store_true", help="Stage 1 deterministic prefilter (compress 500k-word epics 10-30x before LLM extraction).")
-    ap.add_argument("--model", default=DEFAULT_MODEL, help=f"Loopback Ollama model (default: {DEFAULT_MODEL}).")
+    ap.add_argument("--strict-moves-only", action="store_true", help="Allow implicit first-mention `@hold` and report only true use-after-move / use-after-destroy errors (auto-enabled in `all` and `ownership`).")
+    ap.add_argument("--max-words", type=int, default=2400, help="Words per extraction window (only used with --llm-enrich).")
+    ap.add_argument("--max-chunks", type=int, default=0, help="Optional cap on chunks processed (only used with --llm-enrich; 0 = all).")
+    ap.add_argument("--prefilter", action="store_true", help="Stage 1 paragraph prefilter (only used with --llm-enrich).")
+    ap.add_argument("--keep-gutenberg", action="store_true", help="Do not strip Project Gutenberg header/footer boilerplate.")
+    ap.add_argument("--model", default=DEFAULT_MODEL, help=f"Loopback Ollama model for Tier-2 flags (default: {DEFAULT_MODEL}).")
     ap.add_argument("--endpoint", default=DEFAULT_OLLAMA_ENDPOINT)
     ap.add_argument("--out", default="", help="Output verified .novelc.md path.")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON summary.")
     ns = ap.parse_args(argv)
 
-    in_path = pathlib.Path(ns.input).expanduser().resolve()
-    full_text = in_path.read_text(encoding="utf-8", errors="replace")
-    if ns.start_marker:
-        si = full_text.find(ns.start_marker)
-        if si >= 0:
-            full_text = full_text[si:]
-    if ns.end_marker:
-        ei = full_text.find(ns.end_marker)
-        if ei > 0:
-            full_text = full_text[:ei]
-    text = full_text
-
-    if ns.prefilter:
-        g_s = text.find("*** START OF")
-        g_e = text.find("*** END OF")
-        if g_s >= 0 and g_e > g_s:
-            text = text[g_s:g_e]
-            full_text = text
-        if ns.mode in ("ownership", "provenance"):
-            text, pstats = prefilter_ownership_text(text)
-        else:
-            text, pstats = prefilter_text(text)
-        ratio = pstats["total_words"] / max(1, pstats["kept_words"])
-        print(
-            f"Stage 1 prefilter ({ns.mode}): {pstats['total_words']:,}w -> {pstats['kept_words']:,}w "
-            f"({pstats['kept_paras']}/{pstats['total_paras']} paras, {ratio:.1f}x compression)"
-        )
-
-    chunks = chunk_text(text, max_words=ns.max_words)
-    if ns.max_chunks > 0:
-        chunks = chunks[: ns.max_chunks]
-
-    print(f"Scanning {in_path.name} [mode={ns.mode}]: {len(text.split()):,} words across {len(chunks)} chunk(s) using {ns.model}...")
-    all_facts: list[dict[str, Any]] = []
-    confirmed_deaths: list[tuple[str, int, str]] = []
+    in_paths = [pathlib.Path(p).expanduser().resolve() for p in ns.input]
+    in_path = in_paths[0]
+    books_data: list[tuple[str, str]] = []
+    for p in in_paths:
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        if ns.start_marker:
+            si = txt.find(ns.start_marker)
+            if si >= 0:
+                txt = txt[si:]
+        if ns.end_marker:
+            ei = txt.find(ns.end_marker)
+            if ei > 0:
+                txt = txt[:ei]
+        books_data.append((p.name, txt))
+    full_text = "\n\n".join(txt for _, txt in books_data)
+    raw_lines = full_text.splitlines()
     t0 = time.perf_counter()
 
-    if ns.mode == "ownership":
-        sym: dict[str, list[str]] = {"characters": [], "dead": [], "items": [], "setups": [], "secrets": []}
-        def _add_sym(bucket: str, val: str) -> None:
-            v = _slug(val)
-            if v and v not in sym[bucket]:
-                sym[bucket].append(v)
+    confirmed_deaths: list[tuple[str, int, str]] = []
+    post_death_candidates: list[dict[str, Any]] = []
+    tier_label = "Tier-2 (--llm-enrich)" if ns.llm_enrich else "Tier-1 (deterministic, zero-LLM)"
 
-        for i, (_ln, ch) in enumerate(chunks, 1):
-            tc0 = time.perf_counter()
-            evs = extract_ownership_ollama(ch, sym, endpoint=ns.endpoint, model=ns.model)
-            all_facts.append(evs)
-            for it in evs.get("item_events") or []:
-                _add_sym("characters", str(it.get("actor") or ""))
-                _add_sym("characters", str(it.get("to_actor") or ""))
-                item_s = _slug(str(it.get("item") or ""))
-                if item_s and item_s not in _GENERIC_CLASS_NOUNS:
-                    _add_sym("items", item_s)
-            for mv in evs.get("mortality_events") or []:
-                w = str(mv.get("who") or "")
-                _add_sym("characters", w)
-                if str(mv.get("kind") or "").lower() == "die":
-                    _add_sym("dead", w)
-            for lv in evs.get("liveness_events") or []:
-                _add_sym("characters", str(lv.get("actor") or ""))
-                _add_sym("setups", str(lv.get("setup") or ""))
-            for ep in evs.get("epistemic_events") or []:
-                _add_sym("characters", str(ep.get("who") or ""))
-                _add_sym("secrets", str(ep.get("prop") or ""))
-            n_raw = sum(len(evs.get(k) or []) for k in ("item_events", "mortality_events", "liveness_events", "epistemic_events"))
-            print(f"  chunk {i}/{len(chunks)}: {n_raw} candidate event(s) in {time.perf_counter() - tc0:.1f}s [syms: {len(sym['characters'])}c/{len(sym['items'])}i/{len(sym['setups'])}s]")
-        md, stats = build_verified_ownership_markdown(chunks, all_facts)
-    elif ns.mode == "provenance":
-        sym_p: dict[str, list[str]] = {"characters": [], "facts": []}
-        def _add_psym(bucket: str, val: str) -> None:
-            v = _slug(val)
-            if v and v not in sym_p[bucket]:
-                sym_p[bucket].append(v)
-
-        for i, (_ln, ch) in enumerate(chunks, 1):
-            tc0 = time.perf_counter()
-            evs = extract_provenance_ollama(ch, sym_p, endpoint=ns.endpoint, model=ns.model)
-            all_facts.append(evs)
-            for d in evs.get("deaths") or []:
-                _add_psym("characters", str(d.get("who") or ""))
-            for r in evs.get("reveals") or []:
-                _add_psym("facts", str(r.get("fact") or ""))
-                for w in r.get("witnesses") or []:
-                    _add_psym("characters", str(w))
-            for disc in evs.get("disclosures") or []:
-                _add_psym("characters", str(disc.get("from") or ""))
-                for w in disc.get("to") or []:
-                    _add_psym("characters", str(w))
-                f_raw = str(disc.get("fact") or "")
-                if f_raw.upper() != "ALL_NOTES":
-                    _add_psym("facts", f_raw)
-            for kr in evs.get("knowledge_refs") or []:
-                _add_psym("characters", str(kr.get("who") or ""))
-                _add_psym("facts", str(kr.get("fact") or ""))
-            n_raw = sum(len(evs.get(k) or []) for k in ("deaths", "reveals", "disclosures", "knowledge_refs"))
-            print(f"  chunk {i}/{len(chunks)}: {n_raw} provenance event(s) in {time.perf_counter() - tc0:.1f}s [syms: {len(sym_p['characters'])}c/{len(sym_p['facts'])}f]")
-        md, stats, confirmed_deaths = build_verified_provenance_markdown(chunks, all_facts)
+    if not ns.llm_enrich:
+        scan = det_scan.run_deterministic_series_scan(
+            books_data,
+            mode=ns.mode,
+            strip_gutenberg=(not ns.keep_gutenberg),
+        )
+        md = scan["markdown"]
+        confirmed_deaths = scan["confirmed_deaths"]
+        post_death_candidates = scan["post_death_candidates"]
+        extract_s = time.perf_counter() - t0
+        if not ns.as_json:
+            label_str = in_path.name if len(in_paths) == 1 else f"{len(in_paths)} books ({', '.join(p.name for p in in_paths)})"
+            print(
+                f"Tier-1 deterministic scan [{label_str} | mode={ns.mode}]: "
+                f"{len(full_text.split()):,} words, {scan['paragraphs_count']:,} paras, "
+                f"{scan['entities_count']} canonical entities ({scan['ambiguous_aliases_count']} ambiguous aliases skipped), "
+                f"{len(scan['events'])} grounded events in {extract_s * 1000:.1f} ms"
+            )
+            if scan["calendar_stats"]:
+                cs = scan["calendar_stats"]
+                print(
+                    f"  Calendar: anchors={cs['anchors']}, deltas={cs['deltas']}, "
+                    f"bindings={cs['bindings']}, ages={cs['ages']}, attrs={cs['attrs']}"
+                )
+            if scan["ownership_stats"]:
+                os_ = scan["ownership_stats"]
+                print(
+                    f"  Ownership/Cast: deaths={os_['deaths']}, items={os_['items']}, "
+                    f"present={os_['present']}, note_shares={os_['shares']}"
+                )
     else:
-        for i, (_ln, ch) in enumerate(chunks, 1):
-            tc0 = time.perf_counter()
-            facts = extract_facts_ollama(ch, endpoint=ns.endpoint, model=ns.model)
-            all_facts.append(facts)
-            n_raw = sum(len(facts.get(k) or []) for k in ("date_bindings", "calendar_anchors", "date_deltas", "ages", "attributes"))
-            print(f"  chunk {i}/{len(chunks)}: {n_raw} candidate fact(s) in {time.perf_counter() - tc0:.1f}s")
-        md, stats = build_verified_directive_markdown(chunks, all_facts, scope_today_per_chunk=ns.prefilter)
+        llm_mode = "calendar" if ns.mode == "all" else ns.mode
+        text = full_text
+        if ns.prefilter:
+            g_s = text.find("*** START OF")
+            g_e = text.find("*** END OF")
+            if g_s >= 0 and g_e > g_s:
+                text = text[g_s:g_e]
+                full_text = text
+                raw_lines = full_text.splitlines()
+            if llm_mode in ("ownership", "provenance"):
+                text, pstats = prefilter_ownership_text(text)
+            else:
+                text, pstats = prefilter_text(text)
+            ratio = pstats["total_words"] / max(1, pstats["kept_words"])
+            if not ns.as_json:
+                print(
+                    f"Stage 1 prefilter ({llm_mode}): {pstats['total_words']:,}w -> {pstats['kept_words']:,}w "
+                    f"({pstats['kept_paras']}/{pstats['total_paras']} paras, {ratio:.1f}x compression)"
+                )
+
+        chunks = chunk_text(text, max_words=ns.max_words)
+        if ns.max_chunks > 0:
+            chunks = chunks[: ns.max_chunks]
+
+        if not ns.as_json:
+            print(f"Tier-2 LLM enrich {in_path.name} [mode={llm_mode}]: {len(text.split()):,} words across {len(chunks)} chunk(s) using {ns.model}...")
+        all_facts: list[dict[str, Any]] = []
+
+        if llm_mode == "ownership":
+            sym: dict[str, list[str]] = {"characters": [], "dead": [], "items": [], "setups": [], "secrets": []}
+            def _add_sym(bucket: str, val: str) -> None:
+                v = _slug(val)
+                if v and v not in sym[bucket]:
+                    sym[bucket].append(v)
+
+            for i, (_ln, ch) in enumerate(chunks, 1):
+                tc0 = time.perf_counter()
+                evs = extract_ownership_ollama(ch, sym, endpoint=ns.endpoint, model=ns.model)
+                all_facts.append(evs)
+                for it in evs.get("item_events") or []:
+                    _add_sym("characters", str(it.get("actor") or ""))
+                    _add_sym("characters", str(it.get("to_actor") or ""))
+                    item_s = _slug(str(it.get("item") or ""))
+                    if item_s and item_s not in _GENERIC_CLASS_NOUNS:
+                        _add_sym("items", item_s)
+                for mv in evs.get("mortality_events") or []:
+                    w = str(mv.get("who") or "")
+                    _add_sym("characters", w)
+                    if str(mv.get("kind") or "").lower() == "die":
+                        _add_sym("dead", w)
+                for lv in evs.get("liveness_events") or []:
+                    _add_sym("characters", str(lv.get("actor") or ""))
+                    _add_sym("setups", str(lv.get("setup") or ""))
+                for ep in evs.get("epistemic_events") or []:
+                    _add_sym("characters", str(ep.get("who") or ""))
+                    _add_sym("secrets", str(ep.get("prop") or ""))
+                n_raw = sum(len(evs.get(k) or []) for k in ("item_events", "mortality_events", "liveness_events", "epistemic_events"))
+                if not ns.as_json:
+                    print(f"  chunk {i}/{len(chunks)}: {n_raw} candidate event(s) in {time.perf_counter() - tc0:.1f}s [syms: {len(sym['characters'])}c/{len(sym['items'])}i/{len(sym['setups'])}s]")
+            md, stats = build_verified_ownership_markdown(chunks, all_facts)
+        elif llm_mode == "provenance":
+            sym_p: dict[str, list[str]] = {"characters": [], "facts": []}
+            def _add_psym(bucket: str, val: str) -> None:
+                v = _slug(val)
+                if v and v not in sym_p[bucket]:
+                    sym_p[bucket].append(v)
+
+            for i, (_ln, ch) in enumerate(chunks, 1):
+                tc0 = time.perf_counter()
+                evs = extract_provenance_ollama(ch, sym_p, endpoint=ns.endpoint, model=ns.model)
+                all_facts.append(evs)
+                for d in evs.get("deaths") or []:
+                    _add_psym("characters", str(d.get("who") or ""))
+                for r in evs.get("reveals") or []:
+                    _add_psym("facts", str(r.get("fact") or ""))
+                    for w in r.get("witnesses") or []:
+                        _add_psym("characters", str(w))
+                for disc in evs.get("disclosures") or []:
+                    _add_psym("characters", str(disc.get("from") or ""))
+                    for w in disc.get("to") or []:
+                        _add_psym("characters", str(w))
+                    f_raw = str(disc.get("fact") or "")
+                    if f_raw.upper() != "ALL_NOTES":
+                        _add_psym("facts", f_raw)
+                for kr in evs.get("knowledge_refs") or []:
+                    _add_psym("characters", str(kr.get("who") or ""))
+                    _add_psym("facts", str(kr.get("fact") or ""))
+                n_raw = sum(len(evs.get(k) or []) for k in ("deaths", "reveals", "disclosures", "knowledge_refs"))
+                if not ns.as_json:
+                    print(f"  chunk {i}/{len(chunks)}: {n_raw} provenance event(s) in {time.perf_counter() - tc0:.1f}s [syms: {len(sym_p['characters'])}c/{len(sym_p['facts'])}f]")
+            md, stats, confirmed_deaths = build_verified_provenance_markdown(chunks, all_facts)
+            if confirmed_deaths:
+                post_death_candidates = scan_post_death_appearances(full_text, confirmed_deaths)
+        else:
+            for i, (_ln, ch) in enumerate(chunks, 1):
+                tc0 = time.perf_counter()
+                facts = extract_facts_ollama(ch, endpoint=ns.endpoint, model=ns.model)
+                all_facts.append(facts)
+                n_raw = sum(len(facts.get(k) or []) for k in ("date_bindings", "calendar_anchors", "date_deltas", "ages", "attributes"))
+                if not ns.as_json:
+                    print(f"  chunk {i}/{len(chunks)}: {n_raw} candidate fact(s) in {time.perf_counter() - tc0:.1f}s")
+            md, stats = build_verified_directive_markdown(chunks, all_facts, scope_today_per_chunk=ns.prefilter)
+
+        extract_s = time.perf_counter() - t0
+        if not ns.as_json:
+            print(
+                f"Grounding gate: accepted={stats['accepted']}, rejected_ungrounded={stats['rejected_ungrounded']} "
+                f"(total extract={extract_s:.1f}s)"
+            )
 
     out_path = pathlib.Path(ns.out).expanduser().resolve() if ns.out else in_path.with_suffix(f".{ns.mode}.novelc.md")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(md, encoding="utf-8")
-    print(
-        f"Grounding gate: accepted={stats['accepted']}, rejected_ungrounded={stats['rejected_ungrounded']} "
-        f"(total extract={time.perf_counter() - t0:.1f}s)"
-    )
-
-    if confirmed_deaths:
-        reapps = scan_post_death_appearances(full_text, confirmed_deaths)
-        print(f"Full-book post-death cast scan ({len(confirmed_deaths)} confirmed death(s)): {len(reapps)} candidate reappearance(s)")
-        for r in reapps:
-            print(f"  [POST-DEATH CANDIDATE] `{r['who']}` died ~L{r['death_line']}, active at L{r['reappear_line']}: {r['snippet']}")
 
     repo_root = pathlib.Path(__file__).resolve().parents[1]
     novelc_bin = repo_root / "target" / "release" / "novelc"
     if not novelc_bin.is_file():
         subprocess.run(["cargo", "build", "--release", "-p", "novelc", "-q"], cwd=str(repo_root), check=True)
 
-    tl_cmd = [str(novelc_bin), "timeline", str(out_path)]
-    if ns.strict_moves_only or ns.mode == "ownership":
+    tl_cmd = [str(novelc_bin), "timeline", str(out_path), "--json"]
+    if ns.strict_moves_only or ns.mode in ("all", "ownership"):
         tl_cmd.append("--strict-moves-only")
-    proc = subprocess.run(tl_cmd, cwd=str(repo_root), check=False)
+    proc = subprocess.run(tl_cmd, cwd=str(repo_root), capture_output=True, text=True, check=False)
+    try:
+        tl_report = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        tl_report = {"diagnostics": [], "errors": 0, "warnings": 0, "elapsed_us": 0, "clips": 0}
+
+    clips_count = int(tl_report.get("clips") or 0)
+    err_count = int(tl_report.get("errors") or 0)
+    warn_count = int(tl_report.get("warnings") or 0)
+    diagnostics = list(tl_report.get("diagnostics") or [])
+    md_lines = md.splitlines()
+
+    verified_results: list[dict[str, Any]] = []
+    if ns.llm_verify and (diagnostics or post_death_candidates):
+        tv0 = time.perf_counter()
+        if not ns.as_json:
+            print(
+                f"\nTier-2a LLM entailment verification ({ns.model}) on "
+                f"{len(diagnostics)} compiler diagnostic(s) + {len(post_death_candidates)} post-death candidate(s)..."
+            )
+        for d in diagnostics:
+            src_lines = _find_md_provenance_lines(md_lines, d)
+            passages = [(ln, _extract_source_window(raw_lines, ln)) for ln in src_lines]
+            verdict = verify_diagnostic_ollama(
+                f"[{d.get('severity')} :: {d.get('pass')}] {d.get('message')}",
+                str(d.get("detail") or ""),
+                passages,
+                endpoint=ns.endpoint,
+                model=ns.model,
+            )
+            verified_results.append({
+                "source": "novelc_timeline",
+                "diagnostic": d,
+                "src_lines": src_lines,
+                "verification": verdict,
+            })
+        for pd in post_death_candidates:
+            passages = [
+                (int(pd["death_line"]), _extract_source_window(raw_lines, int(pd["death_line"]))),
+                (int(pd["reappear_line"]), _extract_source_window(raw_lines, int(pd["reappear_line"]))),
+            ]
+            verdict = verify_diagnostic_ollama(
+                f"[POST-DEATH CANDIDATE] `{pd['who']}` active after death",
+                f"Died at L{pd['death_line']} (`{pd.get('death_quote', '')[:120]}`); reappeared at L{pd['reappear_line']} (`{pd['snippet']}`)",
+                passages,
+                endpoint=ns.endpoint,
+                model=ns.model,
+            )
+            verified_results.append({
+                "source": "post_death_scan",
+                "candidate": pd,
+                "src_lines": [int(pd["death_line"]), int(pd["reappear_line"])],
+                "verification": verdict,
+            })
+        verify_s = time.perf_counter() - tv0
+    else:
+        verify_s = 0.0
+
+    if ns.as_json:
+        payload = {
+            "input": in_path.name,
+            "mode": ns.mode,
+            "tier": tier_label,
+            "extract_ms": round(extract_s * 1000.0, 2),
+            "solve_us": tl_report.get("elapsed_us", 0),
+            "verify_ms": round(verify_s * 1000.0, 2),
+            "clips_count": clips_count,
+            "error_count": err_count,
+            "warn_count": warn_count,
+            "diagnostics": diagnostics,
+            "post_death_candidates": post_death_candidates,
+            "verified": verified_results,
+            "out_md": str(out_path),
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"Rust solver (`novelc timeline`): clips={clips_count}, "
+            f"errors={err_count}, notes={warn_count}, "
+            f"solve={tl_report.get('elapsed_us', 0)} us"
+        )
+        if not ns.llm_verify:
+            for idx, d in enumerate(diagnostics, 1):
+                src_lns = _find_md_provenance_lines(md_lines, d)
+                src_tag = f" [src~L{','.join(str(x) for x in src_lns)}]" if src_lns else ""
+                print(f"  {idx}. [{d.get('severity')} :: {d.get('pass')}] {d.get('clip_id')} (md:L{d.get('md_line')}){src_tag}")
+                print(f"     {d.get('message')}")
+                print(f"     {d.get('detail')}")
+            if post_death_candidates:
+                print(f"Full-book post-death cast scan ({len(confirmed_deaths)} confirmed death(s)): {len(post_death_candidates)} candidate(s)")
+                for r in post_death_candidates:
+                    print(f"  [POST-DEATH CANDIDATE] `{r['who']}` died ~L{r['death_line']}, active at L{r['reappear_line']}: {r['snippet']}")
+        else:
+            confirmed = [v for v in verified_results if v["verification"].get("verdict") == "CONFIRMED"]
+            uncertain = [v for v in verified_results if v["verification"].get("verdict") == "UNCERTAIN"]
+            filtered = [v for v in verified_results if v["verification"].get("verdict") == "FALSE_POSITIVE"]
+            print(
+                f"Tier-2a verification done in {verify_s:.1f}s: "
+                f"CONFIRMED={len(confirmed)}, UNCERTAIN={len(uncertain)}, FILTERED_FP={len(filtered)}"
+            )
+            for label, bucket in (("CONFIRMED", confirmed), ("UNCERTAIN", uncertain), ("FILTERED_FP", filtered)):
+                for item in bucket:
+                    ver = item["verification"]
+                    if item["source"] == "novelc_timeline":
+                        d = item["diagnostic"]
+                        title = f"[{d.get('pass')}] {d.get('message')} (src~L{','.join(str(x) for x in item['src_lines'])})"
+                    else:
+                        c = item["candidate"]
+                        title = f"[POST-DEATH] `{c['who']}` L{c['death_line']} -> L{c['reappear_line']}"
+                    print(f"  [{label} :: {ver.get('category')}] {title}")
+                    print(f"     {ver.get('reason')}")
+
     if ns.rustc:
-        print("\n--- RUSTC (`novelc check`) BORROW-CHECKER PASS ---")
+        if not ns.as_json:
+            print("\n--- RUSTC (`novelc check`) BORROW-CHECKER PASS ---")
         subprocess.run([str(novelc_bin), "check", str(out_path), "--summary-only"], cwd=str(repo_root), check=False)
+
+    if ns.llm_verify:
+        remaining = [
+            v for v in verified_results
+            if v["verification"].get("verdict") in ("CONFIRMED", "UNCERTAIN")
+        ]
+        return 1 if remaining else 0
     return proc.returncode
 
 

@@ -1252,7 +1252,8 @@ fn lower_markdown(
             "clip" | "location" | "distance" | "establish" | "transit" | "concurrent_self"
             | "revive" | "branch" | "merge" | "loop" | "loop_back" | "calendar_anchor"
             | "date_bind" | "date_delta" | "age" | "attr" | "mutate_attr" | "reveal"
-            | "tell_fact" | "share_notes" | "know_ref" => {
+            | "tell_fact" | "share_notes" | "know_ref" | "require_fsm" | "record"
+            | "replay_reverse" | "replay_forward" | "available" | "clip_date" => {
                 // Analyzed by `novelc timeline` (NLE/CFG/Pass-6/Pass-7 solver); no-op in linear `novelc check`
             }
             _ => {
